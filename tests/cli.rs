@@ -585,6 +585,68 @@ fn export_markdown_and_json() {
 }
 
 #[test]
+fn import_json_restores_notes_and_skips_duplicates() {
+    let src = Ctx::new();
+    src.ok(&[
+        "add",
+        "Первая мысль",
+        "--thread",
+        "Память",
+        "--tag",
+        "память",
+        "--project",
+        "Nit",
+        "--kind",
+        "решение",
+        "--pin",
+    ]);
+    src.ok(&["add", "Продолжает [[#1]]", "--thread", "Память"]);
+    src.ok(&["archive", "2"]);
+    let json_path = src.dir.path().join("backup.json");
+    src.ok(&[
+        "export",
+        "--format",
+        "json",
+        "--out",
+        json_path.to_str().unwrap(),
+    ]);
+
+    let dst = Ctx::new();
+    let out = dst.ok(&["import", json_path.to_str().unwrap()]);
+    assert!(
+        out.contains("заметок добавлено 2 (пропущено 0), нитей добавлено 1"),
+        "{out}"
+    );
+
+    let list = dst.ok(&["list", "--limit", "0"]);
+    assert!(list.contains("Первая мысль"), "{list}");
+    assert!(!list.contains("Продолжает"), "{list}");
+    let archived = dst.ok(&["list", "--archived"]);
+    assert!(archived.contains("Продолжает"), "{archived}");
+    let show1 = dst.ok(&["show", "1"]);
+    assert!(show1.contains("★ закреплено"), "{show1}");
+    assert!(show1.contains("Теги: память"), "{show1}");
+    assert!(show1.contains("Ссылаются: #2"), "{show1}");
+    let show2 = dst.ok(&["show", "2"]);
+    assert!(show2.contains("Ссылается на: #1"), "{show2}");
+
+    // Повторный импорт идемпотентен.
+    let again = dst.ok(&["import", json_path.to_str().unwrap()]);
+    assert!(
+        again.contains("заметок добавлено 0 (пропущено 2), нитей добавлено 0"),
+        "{again}"
+    );
+
+    // Битая JSON-посылка — ошибка с кодом 1.
+    let bad_ctx = Ctx::new();
+    let bad = bad_ctx.dir.path().join("bad.json");
+    std::fs::write(&bad, "{не json").unwrap();
+    let (code, stderr) = bad_ctx.fail(&["import", bad.to_str().unwrap()]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("ошибка:"), "{stderr}");
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);

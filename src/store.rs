@@ -4,9 +4,9 @@ use crate::backup;
 use crate::error::{NitError, Result};
 use crate::format::words_count;
 use crate::model::{
-    Counts, Kind, LinkRef, NewNote, Note, NoteFilter, RevisitItem, RevisitReason, Scope, SearchHit,
-    Stats, TagCount, Thread, ThreadSummary, clean_name, clean_tag, extract_note_links,
-    normalize_key, query_tokens,
+    Counts, ImportSummary, Kind, LinkRef, NewNote, Note, NoteFilter, RevisitItem, RevisitReason,
+    Scope, SearchHit, Stats, TagCount, Thread, ThreadSummary, clean_name, clean_tag,
+    extract_note_links, normalize_key, query_tokens,
 };
 use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
 use rusqlite::types::Value;
@@ -338,6 +338,125 @@ impl Store {
         }
         self.backup_after_write();
         Ok(())
+    }
+
+    /// Импортировать нити и заметки из JSON-бэкапа (`nit export --format json`).
+    /// Повторный импорт пропускает заметки с тем же текстом, видом, нитью и датой создания.
+    /// Сохраняются теги, проект, закрепление, архив, визиты, даты и связи из текста.
+    pub fn import_export(&mut self, threads: &[Thread], notes: &[Note]) -> Result<ImportSummary> {
+        let mut summary = ImportSummary::default();
+        let tx = self.conn.transaction()?;
+        for thread in threads {
+            let clean = clean_name(&thread.name);
+            if clean.is_empty() {
+                continue;
+            }
+            let key = normalize_key(&clean);
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM threads WHERE name_key = ?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.is_none() {
+                tx.execute(
+                    "INSERT INTO threads (name, name_key, summary, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        clean,
+                        key,
+                        thread.summary.trim(),
+                        ts(thread.created_at),
+                        ts(thread.updated_at),
+                    ],
+                )?;
+                summary.threads_added += 1;
+            }
+        }
+
+        for note in notes {
+            let body = validate_body(&note.body)?;
+            let thread_id = match note.thread.as_deref() {
+                Some(name) => {
+                    let clean = clean_name(name);
+                    if clean.is_empty() {
+                        None
+                    } else {
+                        let key = normalize_key(&clean);
+                        let existing: Option<i64> = tx
+                            .query_row(
+                                "SELECT id FROM threads WHERE name_key = ?1",
+                                [&key],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        match existing {
+                            Some(id) => Some(id),
+                            None => {
+                                tx.execute(
+                                    "INSERT INTO threads (name, name_key, summary, created_at, updated_at) \
+                                     VALUES (?1, ?2, '', ?3, ?3)",
+                                    params![clean, key, ts(note.created_at)],
+                                )?;
+                                summary.threads_added += 1;
+                                Some(tx.last_insert_rowid())
+                            }
+                        }
+                    }
+                }
+                None => None,
+            };
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM notes WHERE body = ?1 AND kind = ?2 AND created_at = ?3 \
+                     AND thread_id IS ?4",
+                    params![body, note.kind.as_str(), ts(note.created_at), thread_id,],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                summary.notes_skipped += 1;
+                continue;
+            }
+            let project = note
+                .project
+                .as_deref()
+                .map(clean_name)
+                .filter(|s| !s.is_empty());
+            let project_key = project.as_deref().map(normalize_key);
+            let last_visited = note.last_visited_at.map(ts);
+            tx.execute(
+                "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, archived, \
+                 created_at, updated_at, visits, last_visited_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    thread_id,
+                    body,
+                    note.kind.as_str(),
+                    project,
+                    project_key,
+                    note.pinned as i64,
+                    note.archived as i64,
+                    ts(note.created_at),
+                    ts(note.updated_at),
+                    note.visits,
+                    last_visited,
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            let tags = normalize_tags(&note.tags)?;
+            for tag in &tags {
+                attach_tag(&tx, id, tag)?;
+            }
+            sync_links(&tx, id, &body)?;
+            summary.notes_added += 1;
+        }
+        tx.commit()?;
+        if summary.notes_added > 0 || summary.threads_added > 0 {
+            self.backup_after_write();
+        }
+        Ok(summary)
     }
 
     /// Удалить заметку навсегда. Осиротевшие теги вычищаются.

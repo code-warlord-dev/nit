@@ -43,7 +43,7 @@ pub enum NitError {
     #[error("ошибка ввода-вывода: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("ошибка сериализации: {0}")]
+    #[error("ошибка JSON: {0}")]
     Json(#[from] serde_json::Error),
 
     #[error("{0}")]

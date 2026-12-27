@@ -5,7 +5,7 @@ use crate::format::{format_full, format_short, plural_ru};
 use crate::model::{Note, NoteFilter, Scope, Thread};
 use crate::store::Store;
 use chrono::{DateTime, Datelike, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
@@ -13,7 +13,7 @@ use std::path::Path;
 const EXPORT_MANIFEST: &str = ".nit-export.json";
 
 /// Полный JSON-бэкап.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct JsonExport {
     pub version: u32,
     pub exported_at: DateTime<Utc>,

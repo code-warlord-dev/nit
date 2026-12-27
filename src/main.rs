@@ -8,7 +8,7 @@ use nit::model::{Kind, NewNote, Note, NoteFilter, Scope};
 use nit::store::Store;
 use nit::tui;
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
@@ -120,6 +120,11 @@ enum Cmd {
     Stats,
     /// Экспорт в Markdown (по нитям) или JSON
     Export(ExportArgs),
+    /// Импортировать заметки из JSON-бэкапа (nit export --format json)
+    Import {
+        /// Путь к JSON-файлу бэкапа
+        path: PathBuf,
+    },
     /// Терминальный интерфейс
     Tui,
 }
@@ -314,6 +319,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Revisit { limit } => cmd_revisit(&mut store, limit as usize),
         Cmd::Stats => cmd_stats(&store),
         Cmd::Export(args) => cmd_export(&store, args),
+        Cmd::Import { path } => cmd_import(&mut store, &path),
         Cmd::Tui => tui::run(store),
     }
 }
@@ -833,6 +839,23 @@ fn cmd_export(store: &Store, args: ExportArgs) -> Result<()> {
             }
         },
     }
+    Ok(())
+}
+
+fn cmd_import(store: &mut Store, path: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let export: export::JsonExport = serde_json::from_str(&text)?;
+    if export.version > 1 {
+        return Err(NitError::Other(format!(
+            "неподдерживаемая версия JSON-бэкапа: {} (поддерживается 1)",
+            export.version
+        )));
+    }
+    let summary = store.import_export(&export.threads, &export.notes)?;
+    println!(
+        "✓ Импорт JSON: заметок добавлено {} (пропущено {}), нитей добавлено {}.",
+        summary.notes_added, summary.notes_skipped, summary.threads_added
+    );
     Ok(())
 }
 

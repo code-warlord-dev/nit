@@ -243,6 +243,14 @@ pub struct RevisitItem {
     pub reason: RevisitReason,
 }
 
+/// Итог импорта JSON-бэкапа.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub threads_added: usize,
+    pub notes_added: usize,
+    pub notes_skipped: usize,
+}
+
 /// Тег и число заметок с ним.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagCount {
