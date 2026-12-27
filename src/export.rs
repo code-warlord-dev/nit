@@ -6,6 +6,7 @@ use crate::model::{Confidence, Kind, Note, NoteFilter, Scope, Thread};
 use crate::store::Store;
 use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -27,6 +28,15 @@ pub struct MarkdownSummary {
     pub files: Vec<String>,
     pub notes: usize,
     pub threads: usize,
+}
+
+/// Что получилось после экспорта Obsidian-vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObsidianSummary {
+    pub files: usize,
+    pub notes: usize,
+    pub threads: usize,
+    pub canvas: String,
 }
 
 /// Собрать данные для JSON-бэкапа (включая архив).
@@ -189,6 +199,381 @@ fn is_safe_export_file(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
         && Path::new(name).file_name().and_then(|part| part.to_str()) == Some(name)
+}
+
+fn yaml_escape(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    )
+}
+
+fn note_file_stem(note: &Note) -> String {
+    let collapsed = crate::format::collapse_ws(&note.body);
+    let slug = slugify(&collapsed);
+    format!("{:04}-{}", note.id, slug)
+}
+
+fn rewrite_links_to_obsidian(body: &str, names: &HashMap<i64, String>) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::new();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    let mut k = j;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k + 1 < bytes.len()
+                        && bytes[k] == b']'
+                        && bytes[k + 1] == b']'
+                        && let Ok(id) = body[start..j].parse::<i64>()
+                        && id > 0
+                    {
+                        out.push_str(&body[last..i]);
+                        if let Some(name) = names.get(&id) {
+                            out.push_str(&format!("[[{name}|#{}]]", id));
+                        } else {
+                            out.push_str(&format!("#{} (пока нет)", id));
+                        }
+                        i = k + 2;
+                        last = i;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&body[last..]);
+    out
+}
+
+/// Экспорт в Obsidian-vault: по заметке на файл, wikilinks, нити-MOC, README и `.canvas`.
+pub fn export_obsidian(
+    store: &Store,
+    out_dir: &Path,
+    now: DateTime<Utc>,
+) -> Result<ObsidianSummary> {
+    let mut thread_summaries = store.list_threads()?;
+    thread_summaries.sort_by_key(|s| s.thread.id);
+    let mut notes = store.list_notes(&NoteFilter {
+        scope: Scope::All,
+        ..Default::default()
+    })?;
+    notes.sort_by_key(|n| n.id);
+
+    let notes_dir = out_dir.join("notes");
+    let threads_dir = out_dir.join("threads");
+    fs::create_dir_all(&notes_dir)?;
+    fs::create_dir_all(&threads_dir)?;
+
+    let mut note_names: HashMap<i64, String> = HashMap::new();
+    for note in &notes {
+        note_names.insert(note.id, note_file_stem(note));
+    }
+    let mut thread_names: HashMap<i64, String> = HashMap::new();
+    for summary in &thread_summaries {
+        let stem = format!("{:04}-{}", summary.thread.id, slugify(&summary.thread.name));
+        thread_names.insert(summary.thread.id, stem);
+    }
+    let inbox_stem = "без-нити".to_string();
+    let has_inbox = notes.iter().any(|n| n.thread_id.is_none());
+
+    // Файлы заметок.
+    for note in &notes {
+        let stem = &note_names[&note.id];
+        let mut md = String::new();
+        md.push_str("---\n");
+        md.push_str(&format!("id: {}\n", note.id));
+        md.push_str(&format!("kind: {}\n", note.kind.as_str()));
+        md.push_str(&format!("confidence: {}\n", note.confidence.as_str()));
+        match &note.thread {
+            Some(thread) => md.push_str(&format!("thread: {}\n", yaml_escape(thread))),
+            None => md.push_str("thread: null\n"),
+        }
+        match &note.project {
+            Some(project) => md.push_str(&format!("project: {}\n", yaml_escape(project))),
+            None => md.push_str("project: null\n"),
+        }
+        if note.tags.is_empty() {
+            md.push_str("tags: []\n");
+        } else {
+            md.push_str("tags:\n");
+            for tag in &note.tags {
+                md.push_str(&format!("  - {}\n", yaml_escape(tag)));
+            }
+        }
+        md.push_str(&format!("pinned: {}\n", note.pinned));
+        md.push_str(&format!("archived: {}\n", note.archived));
+        md.push_str(&format!("created: {}\n", note.created_at.to_rfc3339()));
+        md.push_str(&format!("updated: {}\n", note.updated_at.to_rfc3339()));
+        md.push_str(&format!("visits: {}\n", note.visits));
+        md.push_str("---\n\n");
+        md.push_str(&format!("# #{} · {}\n\n", note.id, note.kind.label()));
+        let mut meta: Vec<String> = vec![format_full(&note.created_at)];
+        if note.confidence != Confidence::Fact {
+            meta.push(format!("уверенность: {}", note.confidence.label()));
+        }
+        if let Some(thread) = &note.thread {
+            if let Some(tstem) = note.thread_id.and_then(|tid| thread_names.get(&tid)) {
+                meta.push(format!("нить: [[threads/{tstem}|{thread}]]"));
+            } else {
+                meta.push(format!("нить: {thread}"));
+            }
+        }
+        if let Some(project) = &note.project {
+            meta.push(format!("проект: {project}"));
+        }
+        if note.pinned {
+            meta.push("★ закреплено".to_string());
+        }
+        if note.archived {
+            meta.push("в архиве".to_string());
+        }
+        md.push_str(&meta.join(" · "));
+        md.push_str("\n\n");
+        md.push_str(&rewrite_links_to_obsidian(&note.body, &note_names));
+        md.push('\n');
+        fs::write(notes_dir.join(format!("{stem}.md")), md)?;
+    }
+
+    // MOC-файлы нитей.
+    let mut moc_bodies: HashMap<Option<i64>, String> = HashMap::new();
+    for summary in &thread_summaries {
+        let thread = &summary.thread;
+        let stem = &thread_names[&thread.id];
+        let thread_notes: Vec<&Note> = notes
+            .iter()
+            .filter(|n| n.thread_id == Some(thread.id))
+            .collect();
+        let mut md = String::new();
+        md.push_str("---\n");
+        md.push_str("type: thread\n");
+        md.push_str(&format!("name: {}\n", yaml_escape(&thread.name)));
+        if !thread.summary.is_empty() {
+            md.push_str(&format!("summary: {}\n", yaml_escape(&thread.summary)));
+        }
+        md.push_str("---\n\n");
+        md.push_str(&format!("# {}\n\n", thread.name));
+        if !thread.summary.is_empty() {
+            md.push_str(&format!("> {}\n\n", thread.summary));
+        }
+        md.push_str(&format!(
+            "_Заметок: {} · обновлена {}._\n\n",
+            thread_notes.len(),
+            format_full(&thread.updated_at)
+        ));
+        for note in &thread_notes {
+            let nstem = &note_names[&note.id];
+            let archived = if note.archived {
+                " · в архиве"
+            } else {
+                ""
+            };
+            md.push_str(&format!(
+                "- [[notes/{nstem}|#{} · {} · {}]]{}\n",
+                note.id,
+                note.kind.label(),
+                format_date_short(&note.created_at),
+                archived
+            ));
+        }
+        fs::write(threads_dir.join(format!("{stem}.md")), &md)?;
+        moc_bodies.insert(Some(thread.id), stem.clone());
+    }
+    if has_inbox {
+        let inbox_notes: Vec<&Note> = notes.iter().filter(|n| n.thread_id.is_none()).collect();
+        let mut md = String::new();
+        md.push_str("---\n");
+        md.push_str("type: inbox\n");
+        md.push_str("name: \"Без нити\"\n");
+        md.push_str("---\n\n# Без нити\n\n");
+        for note in &inbox_notes {
+            let nstem = &note_names[&note.id];
+            let archived = if note.archived {
+                " · в архиве"
+            } else {
+                ""
+            };
+            md.push_str(&format!(
+                "- [[notes/{nstem}|#{} · {} · {}]]{}\n",
+                note.id,
+                note.kind.label(),
+                format_date_short(&note.created_at),
+                archived
+            ));
+        }
+        fs::write(threads_dir.join(format!("{inbox_stem}.md")), &md)?;
+    }
+
+    // README / точка входа.
+    let mut index = String::new();
+    index.push_str("# Нить · Obsidian vault\n\n");
+    index.push_str(&format!(
+        "_Экспорт от {}. Заметок: {} · нитей: {}._\n\n",
+        format_full(&now),
+        notes.len(),
+        thread_summaries.len()
+    ));
+    index.push_str("Откройте этот каталог в Obsidian как хранилище (vault): по заметке на файл, связи — wikilinks `[[…]]`, нити — MOC-файлы, карта — `.canvas`.\n\n");
+    index.push_str("## Карта\n\n- [[Карта.canvas|Карта заметок]]\n\n## Нити\n\n");
+    for summary in &thread_summaries {
+        let stem = &thread_names[&summary.thread.id];
+        index.push_str(&format!(
+            "- [[threads/{stem}|{}]] — {}\n",
+            summary.thread.name,
+            plural_ru(
+                summary.note_count + summary.archived_count,
+                "заметка",
+                "заметки",
+                "заметок"
+            )
+        ));
+    }
+    if has_inbox {
+        index.push_str(&format!(
+            "- [[threads/{inbox_stem}|Без нити]] — {}\n",
+            plural_ru(
+                notes.iter().filter(|n| n.thread_id.is_none()).count() as i64,
+                "заметка",
+                "заметки",
+                "заметок"
+            )
+        ));
+    }
+    fs::write(out_dir.join("README.md"), &index)?;
+
+    // Canvas-карта: нить → заметки, плюс рёбра-ссылки между заметками.
+    let mut nodes: Vec<serde_json::Value> = Vec::new();
+    let mut edges: Vec<serde_json::Value> = Vec::new();
+    let mut y_cursor = 0i32;
+    let mut edge_id = 0usize;
+    let add_block = |thread_id: Option<i64>,
+                     header_stem: &str,
+                     block_notes: &[&Note],
+                     y: &mut i32,
+                     nodes: &mut Vec<serde_json::Value>,
+                     edges: &mut Vec<serde_json::Value>,
+                     edge_id: &mut usize| {
+        let header_id = match thread_id {
+            Some(tid) => format!("thread-{tid}"),
+            None => "thread-inbox".to_string(),
+        };
+        let rows = block_notes.len().div_ceil(3).max(1);
+        let height = rows as i32 * 220;
+        nodes.push(serde_json::json!({
+            "id": header_id.clone(),
+            "type": "file",
+            "file": format!("threads/{header_stem}.md"),
+            "x": 0,
+            "y": *y + 40,
+            "width": 300,
+            "height": 90,
+            "color": "4"
+        }));
+        for (idx, note) in block_notes.iter().enumerate() {
+            let col = (idx % 3) as i32;
+            let row = (idx / 3) as i32;
+            let nid = format!("note-{}", note.id);
+            let stem = note_file_stem(note);
+            nodes.push(serde_json::json!({
+                "id": nid,
+                "type": "file",
+                "file": format!("notes/{stem}.md"),
+                "x": 420 + col * 340,
+                "y": *y + row * 220,
+                "width": 300,
+                "height": 150
+            }));
+            edges.push(serde_json::json!({
+                "id": format!("edge-{}", *edge_id),
+                "fromNode": header_id,
+                "fromSide": "right",
+                "toNode": nid,
+                "toSide": "left",
+                "label": "в нити"
+            }));
+            *edge_id += 1;
+            for target in crate::model::extract_note_links(&note.body) {
+                if target != note.id && note_names.contains_key(&target) {
+                    edges.push(serde_json::json!({
+                        "id": format!("edge-{}", *edge_id),
+                        "fromNode": nid,
+                        "fromSide": "right",
+                        "toNode": format!("note-{target}"),
+                        "toSide": "left",
+                        "label": "ссылка"
+                    }));
+                    *edge_id += 1;
+                }
+            }
+        }
+        *y += height + 80;
+    };
+    if has_inbox {
+        let inbox_notes: Vec<&Note> = notes.iter().filter(|n| n.thread_id.is_none()).collect();
+        add_block(
+            None,
+            &inbox_stem,
+            &inbox_notes,
+            &mut y_cursor,
+            &mut nodes,
+            &mut edges,
+            &mut edge_id,
+        );
+    }
+    for summary in &thread_summaries {
+        let thread_notes: Vec<&Note> = notes
+            .iter()
+            .filter(|n| n.thread_id == Some(summary.thread.id))
+            .collect();
+        if thread_notes.is_empty() {
+            continue;
+        }
+        let stem = &moc_bodies[&Some(summary.thread.id)];
+        add_block(
+            Some(summary.thread.id),
+            stem,
+            &thread_notes,
+            &mut y_cursor,
+            &mut nodes,
+            &mut edges,
+            &mut edge_id,
+        );
+    }
+    let canvas_name = "Карта.canvas";
+    let canvas = serde_json::json!({ "nodes": nodes, "edges": edges });
+    let mut canvas_text = serde_json::to_string_pretty(&canvas)?;
+    canvas_text.push('\n');
+    fs::write(out_dir.join(canvas_name), canvas_text)?;
+
+    let files = notes.len() + thread_summaries.len() + usize::from(has_inbox) + 2;
+    Ok(ObsidianSummary {
+        files,
+        notes: notes.len(),
+        threads: thread_summaries.len(),
+        canvas: canvas_name.to_string(),
+    })
+}
+
+fn format_date_short(dt: &DateTime<Utc>) -> String {
+    format!("{:02}.{:02}.{}", dt.day(), dt.month(), dt.year())
 }
 
 /// Разобрать файл Markdown-экспорта (`NN-slug.md` или `00-без-нити.md`).
@@ -667,6 +1052,90 @@ mod tests {
         assert_eq!(
             restored.get_thread("Память").unwrap().summary,
             "Линия о памяти"
+        );
+    }
+
+    #[test]
+    fn obsidian_export_makes_vault_and_canvas() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .create_thread("Память", "Линия о памяти", at(25, 9))
+            .unwrap();
+        store
+            .add_note(
+                &NewNote::new("Первая мысль")
+                    .thread("Память")
+                    .project("Nit")
+                    .kind(Kind::Decision)
+                    .tags(["память"])
+                    .confidence(Confidence::Hypothesis)
+                    .pinned(true),
+                at(25, 10),
+            )
+            .unwrap();
+        store
+            .add_note(
+                &NewNote::new("Продолжает [[#1]] и [[#99]]").thread("Память"),
+                at(26, 10),
+            )
+            .unwrap();
+        let archived = store
+            .add_note(&NewNote::new("В архиве"), at(27, 10))
+            .unwrap();
+        store.set_archived(archived.id, true, at(27, 11)).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("vault");
+        let summary = export_obsidian(&store, &out, at(27, 15)).unwrap();
+        assert_eq!(summary.notes, 3);
+        assert_eq!(summary.threads, 1);
+        assert_eq!(summary.canvas, "Карта.canvas");
+        assert_eq!(summary.files, 7);
+        assert!(out.join("README.md").is_file());
+        assert!(out.join("threads/0001-память.md").is_file());
+        assert!(out.join("threads/без-нити.md").is_file());
+
+        let note1 = fs::read_to_string(out.join("notes/0001-первая-мысль.md")).unwrap();
+        assert!(note1.contains("id: 1"), "{note1}");
+        assert!(note1.contains("confidence: hypothesis"), "{note1}");
+        assert!(note1.contains("- \"память\""), "{note1}");
+        assert!(note1.contains("[[threads/0001-память|Память]]"), "{note1}");
+        assert!(note1.contains("Первая мысль"), "{note1}");
+
+        let note2_name = fs::read_dir(out.join("notes"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|name| name.starts_with("0002-"))
+            .unwrap();
+        let note2 = fs::read_to_string(out.join("notes").join(note2_name)).unwrap();
+        assert!(note2.contains("[[0001-первая-мысль|#1]]"), "{note2}");
+        assert!(note2.contains("#99 (пока нет)"), "{note2}");
+
+        let moc = fs::read_to_string(out.join("threads/0001-память.md")).unwrap();
+        assert!(moc.contains("Линия о памяти"), "{moc}");
+        assert!(
+            moc.contains("[[notes/0001-первая-мысль|#1 · решение"),
+            "{moc}"
+        );
+        let inbox_moc = fs::read_to_string(out.join("threads/без-нити.md")).unwrap();
+        assert!(inbox_moc.contains("в архиве"), "{inbox_moc}");
+
+        let canvas: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("Карта.canvas")).unwrap()).unwrap();
+        assert_eq!(canvas["nodes"].as_array().unwrap().len(), 5);
+        let edges = canvas["edges"].as_array().unwrap();
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["fromNode"] == "note-2" && e["toNode"] == "note-1"),
+            "{edges:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["fromNode"] == "thread-1" && e["toNode"] == "note-1"),
+            "{edges:?}"
         );
     }
 

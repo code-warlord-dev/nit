@@ -3,6 +3,22 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.8.0] — 2026-12-27 «Obsidian»
+
+### Добавлено
+
+- `nit export --format obsidian --out DIR` — экспорт в **Obsidian-vault**:
+  - по заметке на файл `notes/NNNN-slug.md` с YAML frontmatter (`id`, `kind`, `confidence`,
+    `thread`, `project`, `tags`, `pinned`, `archived`, `created`, `updated`, `visits`);
+  - ссылки `[[#ID]]` в тексте превращаются в Obsidian-wikilinks `[[NNNN-slug|#ID]]`
+    (висячие — в текст `#ID (пока нет)`), поэтому граф Obsidian строит связи сам;
+  - MOC-файлы нитей `threads/NNNN-slug.md` и `threads/без-нити.md` со ссылками на заметки;
+  - `README.md` с точкой входа и ссылкой на карту;
+  - `Карта.canvas` — Obsidian Canvas (JSON) с file-нодами нитей и заметок, рёбрами
+    «в нити» и «ссылка» между заметками, автоматической раскладкой по блокам нитей.
+- `export::export_obsidian`, `ObsidianSummary`; формат `obsidian` в `nit export`.
+- Тесты: `obsidian_export_makes_vault_and_canvas`, `export_obsidian_vault`; всего 81 тест.
+
 ## [0.7.0] — 2026-12-27 «Уверенность»
 
 ### Добавлено

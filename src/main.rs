@@ -236,11 +236,13 @@ enum ExportFormat {
     Md,
     /// Полный JSON-бэкап (файл или stdout)
     Json,
+    /// Obsidian-vault: заметки, wikilinks, MOC-нити, .canvas
+    Obsidian,
 }
 
 #[derive(Debug, Args)]
 struct ExportArgs {
-    /// Каталог для Markdown или файл для JSON
+    /// Каталог для Markdown/Obsidian или файл для JSON
     #[arg(short, long, value_name = "PATH")]
     out: Option<PathBuf>,
     /// Формат экспорта
@@ -857,6 +859,18 @@ fn cmd_export(store: &Store, args: ExportArgs) -> Result<()> {
                 print!("{}", export::render_json(store, now)?);
             }
         },
+        ExportFormat::Obsidian => {
+            let out = args.out.unwrap_or_else(|| PathBuf::from("nit-obsidian"));
+            let summary = export::export_obsidian(store, &out, now)?;
+            println!(
+                "✓ Экспорт Obsidian: {} · {} → {}",
+                plural_ru(summary.notes as i64, "заметка", "заметки", "заметок"),
+                plural_ru(summary.threads as i64, "нить", "нити", "нитей"),
+                out.display()
+            );
+            println!("  файлов: {}", summary.files);
+            println!("  карта:  {}", out.join(&summary.canvas).display());
+        }
     }
     Ok(())
 }

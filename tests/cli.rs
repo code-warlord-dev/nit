@@ -754,6 +754,64 @@ fn import_markdown_roundtrip_directory_and_file() {
 }
 
 #[test]
+fn export_obsidian_vault() {
+    let ctx = Ctx::new();
+    ctx.ok(&[
+        "add",
+        "Первая мысль",
+        "--thread",
+        "Память",
+        "--tag",
+        "память",
+    ]);
+    ctx.ok(&["add", "Ссылка [[#1]]"]);
+    ctx.ok(&[
+        "add",
+        "Гипотеза",
+        "--kind",
+        "вопрос",
+        "--confidence",
+        "гипотеза",
+    ]);
+
+    let vault = ctx.dir.path().join("vault");
+    let out = ctx.ok(&[
+        "export",
+        "--format",
+        "obsidian",
+        "--out",
+        vault.to_str().unwrap(),
+    ]);
+    assert!(
+        out.contains("Экспорт Obsidian: 3 заметки · 1 нить"),
+        "{out}"
+    );
+    assert!(out.contains("Карта.canvas"), "{out}");
+    assert!(vault.join("README.md").is_file());
+    assert!(vault.join("Карта.canvas").is_file());
+    assert!(vault.join("notes").is_dir());
+    assert!(vault.join("threads/0001-память.md").is_file());
+
+    // README ссылается на карту и нить.
+    let readme = std::fs::read_to_string(vault.join("README.md")).unwrap();
+    assert!(
+        readme.contains("[[Карта.canvas|Карта заметок]]"),
+        "{readme}"
+    );
+    assert!(
+        readme.contains("[[threads/0001-память|Память]]"),
+        "{readme}"
+    );
+
+    // Canvas — валидный JSON с узлами и рёбрами.
+    let canvas: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vault.join("Карта.canvas")).unwrap())
+            .unwrap();
+    assert!(canvas["nodes"].as_array().unwrap().len() >= 4);
+    assert!(!canvas["edges"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);
