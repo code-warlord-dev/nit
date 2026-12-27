@@ -42,6 +42,11 @@ enum Cmd {
         /// Номер заметки
         id: i64,
     },
+    /// Показать связи заметки: исходящие ссылки и обратные
+    Links {
+        /// Номер заметки
+        id: i64,
+    },
     /// Найти заметки (полнотекстовый поиск)
     Search(SearchArgs),
     /// Отредактировать текст заметки в $EDITOR
@@ -251,6 +256,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Add(args) => cmd_add(&mut store, args),
         Cmd::List(args) => cmd_list(&store, args),
         Cmd::Show { id } => cmd_show(&mut store, id),
+        Cmd::Links { id } => cmd_links(&store, id),
         Cmd::Search(args) => cmd_search(&store, args),
         Cmd::Edit { id } => cmd_edit(&mut store, id),
         Cmd::Tag { id, tags } => cmd_tag(&mut store, id, &tags),
@@ -388,7 +394,71 @@ fn cmd_show(store: &mut Store, id: i64) -> Result<()> {
     let now = Utc::now();
     let note = store.show_note(id, now)?;
     print_note_full(&note, &now);
+    let outgoing = store.outgoing_links(id)?;
+    let incoming = store.incoming_links(id)?;
+    if !outgoing.is_empty() || !incoming.is_empty() {
+        println!();
+        if !outgoing.is_empty() {
+            let parts: Vec<String> = outgoing
+                .iter()
+                .map(|link| {
+                    if link.note.is_some() {
+                        format!("#{}", link.id)
+                    } else {
+                        format!("#{} (пока нет)", link.id)
+                    }
+                })
+                .collect();
+            println!("Ссылается на: {}", parts.join(", "));
+        }
+        if !incoming.is_empty() {
+            let parts: Vec<String> = incoming
+                .iter()
+                .map(|source| format!("#{}", source.id))
+                .collect();
+            println!("Ссылаются: {}", parts.join(", "));
+        }
+    }
     Ok(())
+}
+
+fn cmd_links(store: &Store, id: i64) -> Result<()> {
+    let note = store.get_note(id)?;
+    let outgoing = store.outgoing_links(id)?;
+    let incoming = store.incoming_links(id)?;
+    println!("Связи заметки #{} · {}", note.id, note.kind.label());
+    if outgoing.is_empty() && incoming.is_empty() {
+        println!("Связей нет. Чтобы сослаться на заметку, напишите в тексте [[#ID]].");
+        return Ok(());
+    }
+    let now = Utc::now();
+    if !outgoing.is_empty() {
+        println!("Ссылается на:");
+        for link in &outgoing {
+            match &link.note {
+                Some(target) => print_link_line(target, &now),
+                None => println!("  #{:<4} (заметка пока не создана)", link.id),
+            }
+        }
+    }
+    if !incoming.is_empty() {
+        println!("Ссылаются:");
+        for source in &incoming {
+            print_link_line(source, &now);
+        }
+    }
+    Ok(())
+}
+
+fn print_link_line(note: &Note, now: &DateTime<Utc>) {
+    println!(
+        "  #{:<4} {}  {}  {}  {}",
+        note.id,
+        fit_left(&format_short(&note.created_at, now), 18),
+        fit_left(note.kind.label(), 8),
+        fit_left(note.thread.as_deref().unwrap_or("—"), 18),
+        truncate_chars(&collapse_ws(&note.body), 64)
+    );
 }
 
 fn cmd_search(store: &Store, args: SearchArgs) -> Result<()> {

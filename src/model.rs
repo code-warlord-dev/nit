@@ -207,6 +207,14 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// Исходящая ссылка заметки `[[#ID]]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkRef {
+    pub id: i64,
+    /// `None`, если заметка с таким ID ещё не создана (висячая ссылка).
+    pub note: Option<Note>,
+}
+
 /// Тег и число заметок с ним.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagCount {
@@ -264,6 +272,49 @@ pub fn clean_tag(s: &str) -> crate::error::Result<String> {
     Ok(cleaned)
 }
 
+/// Извлечь из текста заметки ссылки вида `[[#12]]` (допускаются пробелы внутри
+/// скобок: `[[ #12 ]]`). Возвращает ID в порядке появления, без повторов;
+/// ссылки на несуществующие заметки не отбрасываются, самоссылки не исключаются
+/// здесь (это делает хранилище).
+pub fn extract_note_links(body: &str) -> Vec<i64> {
+    let bytes = body.as_bytes();
+    let mut out: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    let mut k = j;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k + 1 < bytes.len() && bytes[k] == b']' && bytes[k + 1] == b']' {
+                        if let Ok(id) = body[start..j].parse::<i64>()
+                            && id > 0
+                            && !out.contains(&id)
+                        {
+                            out.push(id);
+                        }
+                        i = k + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Разбить поисковый запрос на токены (по не-буквенным символам), в нижнем регистре.
 pub fn query_tokens(query: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -277,4 +328,35 @@ pub fn query_tokens(query: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_note_links_parses_valid_references() {
+        assert_eq!(
+            extract_note_links("См. [[#1]], потом [[#2]] и снова [[#1]]."),
+            vec![1, 2]
+        );
+        assert_eq!(extract_note_links("Пробелы [[ #12 ]] тоже ок"), vec![12]);
+        assert_eq!(extract_note_links("Соседние [[#3]][[#4]]"), vec![3, 4]);
+        assert_eq!(
+            extract_note_links("Кириллица вокруг: мысль [[#5]] — продолжение."),
+            vec![5]
+        );
+    }
+
+    #[test]
+    fn extract_note_links_ignores_malformed_and_zero() {
+        assert!(extract_note_links("").is_empty());
+        assert!(extract_note_links("[[1]] [[#]] [[#abc]] [[#0]] [[#-2]] [#3]").is_empty());
+        assert!(extract_note_links("[[#7 и ещё").is_empty());
+        assert_eq!(extract_note_links("[[#7]] и [[#7"), vec![7]);
+        assert_eq!(
+            extract_note_links("#12 — это заголовок, а не ссылка"),
+            Vec::<i64>::new()
+        );
+    }
 }

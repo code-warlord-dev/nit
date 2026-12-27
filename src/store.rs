@@ -4,8 +4,8 @@ use crate::backup;
 use crate::error::{NitError, Result};
 use crate::format::words_count;
 use crate::model::{
-    Counts, Kind, NewNote, Note, NoteFilter, Scope, SearchHit, Stats, TagCount, Thread,
-    ThreadSummary, clean_name, clean_tag, normalize_key, query_tokens,
+    Counts, Kind, LinkRef, NewNote, Note, NoteFilter, Scope, SearchHit, Stats, TagCount, Thread,
+    ThreadSummary, clean_name, clean_tag, extract_note_links, normalize_key, query_tokens,
 };
 use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
 use rusqlite::types::Value;
@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE threads (
@@ -77,6 +77,15 @@ CREATE TRIGGER notes_au AFTER UPDATE OF body ON notes BEGIN
     INSERT INTO notes_fts(notes_fts, rowid, body) VALUES('delete', old.id, old.body);
     INSERT INTO notes_fts(rowid, body) VALUES (new.id, new.body);
 END;
+"#;
+
+const SCHEMA_V2: &str = r#"
+CREATE TABLE note_links (
+    from_note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    to_note_id INTEGER NOT NULL,
+    PRIMARY KEY (from_note_id, to_note_id)
+);
+CREATE INDEX idx_note_links_to ON note_links(to_note_id);
 "#;
 
 const NOTE_COLUMNS: &str = "n.id, n.body, n.kind, n.thread_id, th.name, n.project, n.pinned, \
@@ -164,14 +173,22 @@ impl Store {
         // базе не должны одновременно создавать таблицы. Версию перепроверяем
         // под блокировкой — второй процесс увидит уже готовую схему.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version == 0 {
-            tx.execute_batch(SCHEMA_V1)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else if version > SCHEMA_VERSION {
+        let mut version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
             return Err(NitError::Other(format!(
                 "база создана более новой версией nit (схема {version}, поддерживается {SCHEMA_VERSION})"
             )));
+        }
+        if version == 0 {
+            tx.execute_batch(SCHEMA_V1)?;
+            version = 1;
+            tx.pragma_update(None, "user_version", version)?;
+        }
+        if version < 2 {
+            tx.execute_batch(SCHEMA_V2)?;
+            backfill_links(&tx)?;
+            version = 2;
+            tx.pragma_update(None, "user_version", version)?;
         }
         tx.commit()?;
         Ok(())
@@ -214,6 +231,7 @@ impl Store {
         for tag in &tags {
             attach_tag(&tx, id, tag)?;
         }
+        sync_links(&tx, id, &body)?;
         tx.commit()?;
         self.backup_after_write();
         self.get_note(id)
@@ -221,6 +239,10 @@ impl Store {
 
     /// Получить заметку по id (без отметки визита).
     pub fn get_note(&self, id: i64) -> Result<Note> {
+        self.get_note_opt(id)?.ok_or(NitError::NoteNotFound(id))
+    }
+
+    fn get_note_opt(&self, id: i64) -> Result<Option<Note>> {
         let mut note = self
             .conn
             .query_row(
@@ -228,9 +250,10 @@ impl Store {
                 [id],
                 note_from_row,
             )
-            .optional()?
-            .ok_or(NitError::NoteNotFound(id))?;
-        note.tags = self.load_tags(id)?;
+            .optional()?;
+        if let Some(ref mut note) = note {
+            note.tags = self.load_tags(note.id)?;
+        }
         Ok(note)
     }
 
@@ -273,16 +296,19 @@ impl Store {
         self.get_note(id)
     }
 
-    /// Заменить текст заметки.
+    /// Заменить текст заметки (и пересобрать её исходящие ссылки).
     pub fn update_body(&mut self, id: i64, body: &str, now: DateTime<Utc>) -> Result<Note> {
         let body = validate_body(body)?;
-        let changed = self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE notes SET body = ?1, updated_at = ?2 WHERE id = ?3",
             params![body, ts(now), id],
         )?;
         if changed == 0 {
             return Err(NitError::NoteNotFound(id));
         }
+        sync_links(&tx, id, &body)?;
+        tx.commit()?;
         self.bump_thread_of_note(id, now)?;
         self.backup_after_write();
         self.get_note(id)
@@ -325,6 +351,9 @@ impl Store {
             return Err(NitError::NoteNotFound(id));
         };
         tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        // Исходящие ссылки удалились каскадом; входящие на удалённую заметку
+        // убираем явно, чтобы в индексе не оставалось мусора.
+        tx.execute("DELETE FROM note_links WHERE to_note_id = ?1", [id])?;
         cleanup_tags(&tx)?;
         if let Some(tid) = thread_id {
             touch_thread(&tx, tid, Utc::now())?;
@@ -461,6 +490,47 @@ impl Store {
         )?;
         let rows = stmt.query_map([note_id], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    // ------------------------------------------------------------------
+    // Связи
+    // ------------------------------------------------------------------
+
+    /// Исходящие ссылки заметки: цели `[[#ID]]` из её текста.
+    pub fn outgoing_links(&self, id: i64) -> Result<Vec<LinkRef>> {
+        self.get_note(id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT to_note_id FROM note_links WHERE from_note_id = ?1 ORDER BY to_note_id ASC",
+        )?;
+        let ids = stmt
+            .query_map([id], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for target in ids {
+            out.push(LinkRef {
+                id: target,
+                note: self.get_note_opt(target)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Входящие ссылки (обратные): заметки, в тексте которых есть `[[#id]]`.
+    pub fn incoming_links(&self, id: i64) -> Result<Vec<Note>> {
+        self.get_note(id)?;
+        let sql = format!(
+            "{NOTE_SELECT} JOIN note_links l ON l.from_note_id = n.id \
+             WHERE l.to_note_id = ?1 ORDER BY n.created_at ASC, n.id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([id], note_from_row)?;
+        let mut notes = Vec::new();
+        for row in rows {
+            let mut note = row?;
+            note.tags = self.load_tags(note.id)?;
+            notes.push(note);
+        }
+        Ok(notes)
     }
 
     // ------------------------------------------------------------------
@@ -959,6 +1029,46 @@ fn cleanup_tags(conn: &Connection) -> Result<()> {
         "DELETE FROM tags WHERE NOT EXISTS (SELECT 1 FROM note_tags nt WHERE nt.tag_id = tags.id)",
         [],
     )?;
+    Ok(())
+}
+
+/// Пересобрать исходящие ссылки заметки из её текста.
+fn sync_links(conn: &Connection, from_id: i64, body: &str) -> Result<()> {
+    conn.execute("DELETE FROM note_links WHERE from_note_id = ?1", [from_id])?;
+    for target in extract_note_links(body) {
+        if target == from_id {
+            continue;
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO note_links (from_note_id, to_note_id) VALUES (?1, ?2)",
+            params![from_id, target],
+        )?;
+    }
+    Ok(())
+}
+
+/// Заполнить `note_links` по текстам существующих заметок (миграция v1 → v2).
+fn backfill_links(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT id, body FROM notes")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut pairs: Vec<(i64, i64)> = Vec::new();
+    for row in rows {
+        let (id, body) = row?;
+        for target in extract_note_links(&body) {
+            if target != id {
+                pairs.push((id, target));
+            }
+        }
+    }
+    drop(stmt);
+    for (from_id, to_id) in pairs {
+        conn.execute(
+            "INSERT OR IGNORE INTO note_links (from_note_id, to_note_id) VALUES (?1, ?2)",
+            params![from_id, to_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -1657,6 +1767,132 @@ mod tests {
         );
         assert!(stats.oldest.is_some());
         assert!(stats.newest.is_some());
+    }
+
+    #[test]
+    fn links_and_backlinks_follow_bodies() {
+        let mut store = Store::open_in_memory().unwrap();
+        let n1 = add(&mut store, "Первая мысль", 20);
+        let n2 = store
+            .add_note(
+                &NewNote::new(
+                    "Ссылается на [[#1]], на будущую [[#3]] и снова [[#1]]; на себя [[#2]]",
+                ),
+                at(21, 12),
+            )
+            .unwrap();
+
+        let outgoing = store.outgoing_links(n2.id).unwrap();
+        assert_eq!(
+            outgoing.iter().map(|link| link.id).collect::<Vec<_>>(),
+            vec![n1.id, 3]
+        );
+        assert!(outgoing[0].note.is_some());
+        assert!(outgoing[1].note.is_none(), "висячая ссылка хранится");
+
+        let incoming = store.incoming_links(n1.id).unwrap();
+        assert_eq!(
+            incoming.iter().map(|note| note.id).collect::<Vec<_>>(),
+            vec![n2.id]
+        );
+        assert!(store.incoming_links(n2.id).unwrap().is_empty());
+
+        // Появилась заметка #3 — висячая ссылка разрешилась, а #3 ссылается обратно.
+        let n3 = store
+            .add_note(&NewNote::new("Третья, отвечает на [[#2]]"), at(22, 12))
+            .unwrap();
+        assert_eq!(n3.id, 3);
+        let outgoing = store.outgoing_links(n2.id).unwrap();
+        assert!(outgoing[1].note.is_some());
+        let incoming = store.incoming_links(n2.id).unwrap();
+        assert_eq!(
+            incoming.iter().map(|note| note.id).collect::<Vec<_>>(),
+            vec![n3.id]
+        );
+
+        // Изменение текста пересобирает исходящие ссылки.
+        store
+            .update_body(n2.id, "Теперь только [[#3]]", at(23, 12))
+            .unwrap();
+        let outgoing = store.outgoing_links(n2.id).unwrap();
+        assert_eq!(
+            outgoing.iter().map(|link| link.id).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert!(store.incoming_links(n1.id).unwrap().is_empty());
+
+        store.update_body(n2.id, "Без ссылок", at(24, 12)).unwrap();
+        assert!(store.outgoing_links(n2.id).unwrap().is_empty());
+        assert!(store.incoming_links(n3.id).unwrap().is_empty());
+
+        // Удаление цели убирает входящие ссылки; удаление источника — исходящие.
+        let n4 = store
+            .add_note(&NewNote::new("Ещё одна ссылка на [[#3]]"), at(25, 12))
+            .unwrap();
+        assert_eq!(store.incoming_links(n3.id).unwrap().len(), 1);
+        store.delete_note(n3.id).unwrap();
+        assert!(store.outgoing_links(n2.id).unwrap().is_empty());
+        assert!(store.outgoing_links(n4.id).unwrap().is_empty());
+        let link_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM note_links", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(link_rows, 0);
+
+        assert_eq!(
+            store.outgoing_links(999).unwrap_err().to_string(),
+            "заметка #999 не найдена"
+        );
+    }
+
+    #[test]
+    fn migrates_v1_links_from_existing_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nit.db");
+        let now = ts(at(27, 10));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO notes (id, body, kind, created_at, updated_at) \
+                 VALUES (1, 'Первая', 'thought', ?1, ?1)",
+                [&now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notes (id, body, kind, created_at, updated_at) \
+                 VALUES (2, 'Продолжает [[#1]] и [[#7]]', 'thought', ?1, ?1)",
+                [&now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notes (id, body, kind, created_at, updated_at) \
+                 VALUES (3, 'На себя [[#3]]', 'thought', ?1, ?1)",
+                [&now],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let outgoing = store.outgoing_links(2).unwrap();
+        assert_eq!(
+            outgoing.iter().map(|link| link.id).collect::<Vec<_>>(),
+            vec![1, 7]
+        );
+        assert!(outgoing[0].note.is_some());
+        assert!(outgoing[1].note.is_none());
+        let incoming = store.incoming_links(1).unwrap();
+        assert_eq!(
+            incoming.iter().map(|note| note.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(store.outgoing_links(3).unwrap().is_empty());
     }
 
     #[test]

@@ -822,6 +822,41 @@ fn reads_do_not_create_backups() {
 }
 
 #[test]
+fn links_command_and_show_relations() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Первая мысль"]);
+    ctx.ok(&[
+        "add",
+        "Продолжает [[#1]] и заглядывает в [[#9]]; повтор [[ #1 ]]",
+    ]);
+
+    let show2 = ctx.ok(&["show", "2"]);
+    assert!(show2.contains("Ссылается на: #1, #9 (пока нет)"), "{show2}");
+    assert!(!show2.contains("Ссылаются:"), "{show2}");
+
+    let links2 = ctx.ok(&["links", "2"]);
+    assert!(links2.contains("Связи заметки #2"), "{links2}");
+    assert!(links2.contains("Ссылается на:"), "{links2}");
+    assert!(links2.contains("#1"), "{links2}");
+    assert!(links2.contains("заметка пока не создана"), "{links2}");
+
+    let links1 = ctx.ok(&["links", "1"]);
+    assert!(links1.contains("Ссылаются:"), "{links1}");
+    assert!(links1.contains("#2"), "{links1}");
+
+    let show1 = ctx.ok(&["show", "1"]);
+    assert!(show1.contains("Ссылаются: #2"), "{show1}");
+
+    ctx.ok(&["add", "Третья без связей"]);
+    let links3 = ctx.ok(&["links", "3"]);
+    assert!(links3.contains("Связей нет"), "{links3}");
+
+    let (code, stderr) = ctx.fail(&["links", "99"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("заметка #99 не найдена"), "{stderr}");
+}
+
+#[test]
 fn database_is_created_at_given_path_and_env_var_works() {
     let ctx = Ctx::new();
     let db = ctx.dir.path().join("nested").join("dir").join("app.db");

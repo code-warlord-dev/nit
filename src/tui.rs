@@ -766,7 +766,7 @@ fn render(frame: &mut Frame, app: &App) {
 
     render_header(frame, chunks[0], app);
     match &app.mode {
-        Mode::Reading { note, scroll } => render_reading(frame, chunks[1], note, *scroll),
+        Mode::Reading { note, scroll } => render_reading(frame, chunks[1], app, note, *scroll),
         _ => render_main(frame, chunks[1], app),
     }
     render_footer(frame, chunks[2], app);
@@ -1047,6 +1047,12 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
         meta2.join(" · "),
         Style::default().add_modifier(Modifier::DIM),
     ));
+    if let Some(links) = links_summary(&app.store, note.id) {
+        lines.push(Line::styled(
+            links,
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
     lines.push(Line::from(""));
     for line in note.body.lines() {
         lines.push(Line::from(line.to_string()));
@@ -1064,7 +1070,41 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn render_reading(frame: &mut Frame, area: Rect, note: &Note, scroll: u16) {
+/// Короткая строка связей для предпросмотра и чтения: `→ #2 · ← #3`.
+fn links_summary(store: &Store, id: i64) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(outgoing) = store.outgoing_links(id)
+        && !outgoing.is_empty()
+    {
+        let ids: Vec<String> = outgoing
+            .iter()
+            .map(|link| {
+                if link.note.is_some() {
+                    format!("#{}", link.id)
+                } else {
+                    format!("#{}?", link.id)
+                }
+            })
+            .collect();
+        parts.push(format!("→ {}", ids.join(", ")));
+    }
+    if let Ok(incoming) = store.incoming_links(id)
+        && !incoming.is_empty()
+    {
+        let ids: Vec<String> = incoming
+            .iter()
+            .map(|note| format!("#{}", note.id))
+            .collect();
+        parts.push(format!("← {}", ids.join(", ")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+fn render_reading(frame: &mut Frame, area: Rect, app: &App, note: &Note, scroll: u16) {
     let block = Block::bordered().title(Span::styled(
         format!(" Чтение · #{} · {} ", note.id, note.kind.label()),
         Style::default()
@@ -1112,6 +1152,12 @@ fn render_reading(frame: &mut Frame, area: Rect, note: &Note, scroll: u16) {
     if note.updated_at > note.created_at {
         lines.push(Line::styled(
             format!("Изменена: {}", format_full(&note.updated_at)),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+    if let Some(links) = links_summary(&app.store, note.id) {
+        lines.push(Line::styled(
+            links,
             Style::default().add_modifier(Modifier::DIM),
         ));
     }
