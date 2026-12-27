@@ -23,7 +23,7 @@ src/
   main.rs     ← CLI на clap (единственный бинарник)
 tests/
   cli.rs      ← интеграционные тесты бинарника через CARGO_BIN_EXE_nit
-docs/adr/     ← архитектурные решения (0001 SQLite/FTS5, 0002 ratatui)
+docs/adr/     ← архитектурные решения (0001 SQLite/FTS5, 0002 ratatui, 0003 конкурентность)
 ```
 
 ## Правила

@@ -8,7 +8,7 @@ use crate::model::{
 };
 use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use std::path::Path;
 use std::time::Duration;
 
@@ -113,22 +113,38 @@ impl Store {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         // WAL для файловых баз; для :memory: SQLite сам вернёт "memory".
         let _ = conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()));
+        // Все транзакции по умолчанию — IMMEDIATE: блокировка на запись берётся
+        // в начале транзакции и ждёт busy_timeout, а не падает с SQLITE_BUSY
+        // после чтения (важно для параллельных процессов `nit add`).
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
         Self::migrate(&mut conn)?;
         Ok(Self { conn })
     }
 
     fn migrate(conn: &mut Connection) -> Result<()> {
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(NitError::Other(format!(
+                "база создана более новой версией nit (схема {version}, поддерживается {SCHEMA_VERSION})"
+            )));
+        }
+        if version == SCHEMA_VERSION {
+            return Ok(());
+        }
+        // Миграция сериализуется IMMEDIATE-транзакцией: два процесса на новой
+        // базе не должны одновременно создавать таблицы. Версию перепроверяем
+        // под блокировкой — второй процесс увидит уже готовую схему.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version == 0 {
-            let tx = conn.transaction()?;
             tx.execute_batch(SCHEMA_V1)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
         } else if version > SCHEMA_VERSION {
             return Err(NitError::Other(format!(
                 "база создана более новой версией nit (схема {version}, поддерживается {SCHEMA_VERSION})"
             )));
         }
+        tx.commit()?;
         Ok(())
     }
 

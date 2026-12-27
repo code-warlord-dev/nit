@@ -656,6 +656,50 @@ fn version_help_and_empty_database_behaviour() {
 }
 
 #[test]
+fn concurrent_adds_do_not_lose_notes() {
+    let ctx = Ctx::new();
+    let db = ctx.db();
+    let workers = 8usize;
+    let rounds = 12usize;
+
+    // Первый раунд идёт на новую базу (гонка миграции), остальные — на «тёплой».
+    for round in 0..rounds {
+        let mut children = Vec::with_capacity(workers);
+        for j in 0..workers {
+            let child = Command::new(env!("CARGO_BIN_EXE_nit"))
+                .env_remove("NIT_DB")
+                .env_remove("XDG_DATA_HOME")
+                .arg("--db")
+                .arg(&db)
+                .args(["add", &format!("параллельная заметка {round}-{j}")])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            children.push(child);
+        }
+        for (j, child) in children.into_iter().enumerate() {
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "раунд {round}, процесс {j}: код {:?}\nstderr: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // Ни одна заметка не потерялась и все попали в FTS-индекс.
+    let json_text = ctx.ok(&["export", "--format", "json"]);
+    let value: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(value["notes"].as_array().unwrap().len(), workers * rounds);
+
+    let found = ctx.ok(&["search", "параллельная", "--limit", "0"]);
+    let hits = found.lines().filter(|line| line.starts_with('#')).count();
+    assert_eq!(hits, workers * rounds);
+}
+
+#[test]
 fn database_is_created_at_given_path_and_env_var_works() {
     let ctx = Ctx::new();
     let db = ctx.dir.path().join("nested").join("dir").join("app.db");
