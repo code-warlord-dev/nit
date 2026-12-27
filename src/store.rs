@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE threads (
@@ -97,6 +97,15 @@ const NOTE_SELECT: &str = "SELECT n.id, n.body, n.kind, n.thread_id, th.name, n.
      n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at, n.confidence, \
      n.context, n.why, n.about \
      FROM notes n LEFT JOIN threads th ON th.id = n.thread_id";
+
+/// Запись журнала изменений уверенности.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfidenceChange {
+    pub note_id: i64,
+    pub old: Option<String>,
+    pub new: String,
+    pub changed_at: String,
+}
 
 /// Хранилище заметок.
 pub struct Store {
@@ -209,6 +218,20 @@ impl Store {
             version = 4;
             tx.pragma_update(None, "user_version", version)?;
         }
+        if version < 5 {
+            tx.execute_batch(
+                "CREATE TABLE confidence_history ( \
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                    note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE, \
+                    old_confidence TEXT, \
+                    new_confidence TEXT NOT NULL, \
+                    changed_at TEXT NOT NULL \
+                 ); \
+                 CREATE INDEX idx_confidence_history_note ON confidence_history(note_id);",
+            )?;
+            version = 5;
+            tx.pragma_update(None, "user_version", version)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -256,6 +279,11 @@ impl Store {
             ],
         )?;
         let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+             VALUES (?1, NULL, ?2, ?3)",
+            params![id, new.confidence.as_str(), ts(now)],
+        )?;
         for tag in &tags {
             attach_tag(&tx, id, tag)?;
         }
@@ -476,6 +504,11 @@ impl Store {
                 ],
             )?;
             let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                 VALUES (?1, NULL, ?2, ?3)",
+                params![id, note.confidence.as_str(), ts(note.created_at)],
+            )?;
             let tags = normalize_tags(&note.tags)?;
             for tag in &tags {
                 attach_tag(&tx, id, tag)?;
@@ -488,6 +521,48 @@ impl Store {
             self.backup_after_write();
         }
         Ok(summary)
+    }
+
+    /// Сменить уверенность заметки, записав переход в журнал `confidence_history`.
+    pub fn set_confidence(
+        &mut self,
+        id: i64,
+        confidence: Confidence,
+        now: DateTime<Utc>,
+    ) -> Result<Note> {
+        let old = self.get_note(id)?.confidence;
+        if old != confidence {
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "UPDATE notes SET confidence = ?1, updated_at = ?2 WHERE id = ?3",
+                params![confidence.as_str(), ts(now), id],
+            )?;
+            tx.execute(
+                "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, old.as_str(), confidence.as_str(), ts(now)],
+            )?;
+            tx.commit()?;
+            self.backup_after_write();
+        }
+        self.get_note(id)
+    }
+
+    /// Журнал изменений уверенности.
+    pub fn confidence_history(&self) -> Result<Vec<ConfidenceChange>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT note_id, old_confidence, new_confidence, changed_at \
+             FROM confidence_history ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ConfidenceChange {
+                note_id: row.get(0)?,
+                old: row.get(1)?,
+                new: row.get(2)?,
+                changed_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Получить заметку и обновить поля контекста/зачем/о чём (None — очистить).
@@ -537,6 +612,16 @@ impl Store {
                 .filter(|s| !s.is_empty());
             let project_key = project.as_deref().map(normalize_key);
             let tags = normalize_tags(&note.tags)?;
+            let old_confidence: Option<String> = if note.id > 0 {
+                tx.query_row(
+                    "SELECT confidence FROM notes WHERE id = ?1",
+                    [note.id],
+                    |row| row.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
             let exists: Option<i64> = if note.id > 0 {
                 tx.query_row("SELECT id FROM notes WHERE id = ?1", [note.id], |row| {
                     row.get(0)
@@ -628,6 +713,26 @@ impl Store {
             };
             if exists.is_some() {
                 summary.notes_updated += 1;
+                if let Some(old) = old_confidence
+                    && old != note.confidence.as_str()
+                {
+                    tx.execute(
+                        "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            id,
+                            old,
+                            note.confidence.as_str(),
+                            ts(note.updated_at)
+                        ],
+                    )?;
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                     VALUES (?1, NULL, ?2, ?3)",
+                    params![id, note.confidence.as_str(), ts(note.created_at)],
+                )?;
             }
             for tag in &tags {
                 attach_tag(&tx, id, tag)?;
@@ -2289,7 +2394,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let old = store.get_note(1).unwrap();
         assert_eq!(old.confidence, Confidence::Fact);
         assert!(old.context.is_none() && old.why.is_none() && old.about.is_none());

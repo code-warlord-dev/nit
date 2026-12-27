@@ -3,6 +3,20 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.20.0] — 2026-12-27 «Калибровка»
+
+### Добавлено
+
+- Схема БД **v5**: таблица `confidence_history(note_id, old_confidence, new_confidence, changed_at)`
+  (каскадно чистится при удалении заметки); при создании/импорте пишется начальная запись,
+  при смене уверенности — переход.
+- Команда `nit confidence <ID> <fact|hypothesis|observation|факт|гипотеза|наблюдение>`:
+  меняет уверенность и пишет переход в журнал (`Store::set_confidence`,
+  `Store::confidence_history`, `ConfidenceChange`).
+- В `nit insights` — раздел **«Калибровка уверенности»**: сколько сейчас фактов/гипотез/
+  наблюдений, сколько гипотез было всего и сколько из них подтвердилось фактом (процент).
+- Тесты: `confidence_command_and_calibration`, миграция до v5; всего 96 тестов.
+
 ## [0.19.0] — 2026-12-27 «Доказательства в Obsidian»
 
 ### Добавлено

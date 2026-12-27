@@ -36,6 +36,17 @@ pub struct Insights {
     pub unanswered_questions: Vec<Note>,
     pub non_facts: Vec<ScoredNote>,
     pub mature_decisions: Vec<ScoredNote>,
+    pub calibration: Calibration,
+}
+
+/// Калибровка уверенности по журналу изменений.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Calibration {
+    pub current_facts: usize,
+    pub current_hypotheses: usize,
+    pub current_observations: usize,
+    pub hypotheses_total: usize,
+    pub became_fact: usize,
 }
 
 fn confidence_prior(confidence: Confidence) -> f64 {
@@ -256,6 +267,42 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
     });
     mature_decisions.truncate(limit);
 
+    let history = store.confidence_history()?;
+    let mut ever_hypothesis: HashSet<i64> = notes
+        .iter()
+        .filter(|note| note.confidence == Confidence::Hypothesis)
+        .map(|note| note.id)
+        .collect();
+    for change in &history {
+        if change.old.as_deref() == Some("hypothesis") || change.new == "hypothesis" {
+            ever_hypothesis.insert(change.note_id);
+        }
+    }
+    let current_fact_ids: HashSet<i64> = notes
+        .iter()
+        .filter(|note| note.confidence == Confidence::Fact)
+        .map(|note| note.id)
+        .collect();
+    let calibration = Calibration {
+        current_facts: notes
+            .iter()
+            .filter(|n| n.confidence == Confidence::Fact)
+            .count(),
+        current_hypotheses: notes
+            .iter()
+            .filter(|n| n.confidence == Confidence::Hypothesis)
+            .count(),
+        current_observations: notes
+            .iter()
+            .filter(|n| n.confidence == Confidence::Observation)
+            .count(),
+        hypotheses_total: ever_hypothesis.len(),
+        became_fact: ever_hypothesis
+            .iter()
+            .filter(|id| current_fact_ids.contains(id))
+            .count(),
+    };
+
     Ok(Insights {
         notes_total: all_notes.len(),
         active: notes.len(),
@@ -264,6 +311,7 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
         unanswered_questions,
         non_facts,
         mature_decisions,
+        calibration,
     })
 }
 

@@ -48,6 +48,14 @@ enum Cmd {
         /// Номер заметки
         id: i64,
     },
+    /// Сменить уверенность заметки (факт / гипотеза / наблюдение)
+    Confidence {
+        /// Номер заметки
+        id: i64,
+        /// fact/факт, hypothesis/гипотеза, observation/наблюдение
+        #[arg(value_parser = parse_confidence)]
+        confidence: Confidence,
+    },
     /// Похожие заметки: TF-IDF по тексту + ссылки, общие теги и нить
     Related {
         /// Номер заметки
@@ -338,6 +346,25 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::List(args) => cmd_list(&store, args),
         Cmd::Show { id } => cmd_show(&mut store, id),
         Cmd::Links { id } => cmd_links(&store, id),
+        Cmd::Confidence { id, confidence } => {
+            let old = store.get_note(id)?.confidence;
+            let note = store.set_confidence(id, confidence, Utc::now())?;
+            if old == note.confidence {
+                println!(
+                    "Уверенность заметки #{} уже {}.",
+                    note.id,
+                    note.confidence.label()
+                );
+            } else {
+                println!(
+                    "✓ Уверенность заметки #{}: {} → {}.",
+                    note.id,
+                    old.label(),
+                    note.confidence.label()
+                );
+            }
+            Ok(())
+        }
         Cmd::Related { id, limit } => cmd_related(&store, id, limit as usize),
         Cmd::Search(args) => cmd_search(&store, args),
         Cmd::Edit { id } => cmd_edit(&mut store, id),
@@ -1034,6 +1061,23 @@ fn cmd_insights(store: &Store, limit: usize) -> Result<()> {
         );
     }
 
+    println!("\nКалибровка уверенности:");
+    println!(
+        "  сейчас: фактов {} · гипотез {} · наблюдений {}",
+        data.calibration.current_facts,
+        data.calibration.current_hypotheses,
+        data.calibration.current_observations
+    );
+    let rate = if data.calibration.hypotheses_total > 0 {
+        data.calibration.became_fact as f64 / data.calibration.hypotheses_total as f64 * 100.0
+    } else {
+        0.0
+    };
+    println!(
+        "  гипотез всего: {} · подтвердились фактом: {} ({:.0}%)",
+        data.calibration.hypotheses_total, data.calibration.became_fact, rate
+    );
+
     println!("\nЗрелость решений (топ):");
     if data.mature_decisions.is_empty() {
         println!("  —");
@@ -1116,6 +1160,7 @@ complete -c nit -n "__fish_use_subcommand" -a list -d "Показать заме
 complete -c nit -n "__fish_use_subcommand" -a show -d "Показать заметку целиком"
 complete -c nit -n "__fish_use_subcommand" -a links -d "Связи заметки"
 complete -c nit -n "__fish_use_subcommand" -a related -d "Похожие заметки"
+complete -c nit -n "__fish_use_subcommand" -a confidence -d "Сменить уверенность"
 complete -c nit -n "__fish_use_subcommand" -a search -d "Полнотекстовый поиск"
 complete -c nit -n "__fish_use_subcommand" -a edit -d "Редактировать в \$EDITOR"
 complete -c nit -n "__fish_use_subcommand" -a tag -d "Изменить теги"
@@ -1178,7 +1223,7 @@ _nit_completion() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     subcmd="${COMP_WORDS[1]}"
-    local cmds="add list show links related search edit tag pin unpin archive restore rm move threads thread tags revisit stats insights export import tui completions"
+    local cmds="add list show links related confidence search edit tag pin unpin archive restore rm move threads thread tags revisit stats insights export import tui completions"
     local global="--db --backup-dir --version --help"
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$cmds $global" -- "$cur") )
@@ -1212,6 +1257,7 @@ _nit() {
         'show:Показать заметку целиком'
         'links:Связи заметки'
         'related:Похожие заметки'
+        'confidence:Сменить уверенность'
         'search:Полнотекстовый поиск'
         'edit:Редактировать в $EDITOR'
         'tag:Изменить теги'

@@ -1100,6 +1100,28 @@ fn revisit_smart_prefers_unfinished_questions() {
 }
 
 #[test]
+fn confidence_command_and_calibration() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Гипотеза о памяти", "--confidence", "гипотеза"]);
+    let out = ctx.ok(&["confidence", "1", "факт"]);
+    assert!(out.contains("гипотеза → факт"), "{out}");
+    let same = ctx.ok(&["confidence", "1", "факт"]);
+    assert!(same.contains("уже факт"), "{same}");
+    let (code, _) = ctx.fail(&["confidence", "1", "сомнение"]);
+    assert_eq!(code, Some(2));
+    let insights = ctx.ok(&["insights", "--limit", "5"]);
+    assert!(insights.contains("Калибровка уверенности"), "{insights}");
+    assert!(
+        insights.contains("сейчас: фактов 1 · гипотез 0 · наблюдений 0"),
+        "{insights}"
+    );
+    assert!(
+        insights.contains("гипотез всего: 1 · подтвердились фактом: 1 (100%)"),
+        "{insights}"
+    );
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);
