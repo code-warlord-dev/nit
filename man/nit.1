@@ -1,0 +1,162 @@
+.TH NIT 1 "2026-12-27" "nit 0.17.0" "Руководство пользователя"
+.SH NAME
+nit \- личная память, которая переживает сессию
+.SH SYNOPSIS
+.B nit
+[\fI\,--db PATH\/\fR] [\fI\,--backup-dir DIR\/\fR] \fI\,КОМАНДА\/\fR [\fI\,АРГУМЕНТЫ\/\fR]
+.SH DESCRIPTION
+.B nit
+— локальный дневник мыслей, решений, вопросов и находок в одном файле SQLite с
+полнотекстовым поиском FTS5. Поддерживает нити, теги, проекты, закрепление, архив,
+ссылки \fB[[#ID]]\fR и \fB[[#ID|отношение]]\fR, уверенность записи, контекст
+(\fBcontext\fR, \fBwhy\fR, \fBabout\fR), резервные копии, экспорт/импорт Markdown, JSON и
+Obsidian-vault, аналитику и TUI. Сеть не используется.
+.SH GLOBAL OPTIONS
+.TP
+.BI \-\-db " PATH"
+Путь к базе (по умолчанию \fI$NIT_DB\fR, иначе \fI$XDG_DATA_HOME/nit/nit.db\fR,
+иначе \fI~/.local/share/nit/nit.db\fR).
+.TP
+.BI \-\-backup-dir " DIR"
+Каталог дневных снимков базы (или переменная \fBNIT_BACKUP_DIR\fR). После каждого
+изменения базы создаётся \fInit-ГГГГ-ММ-ДД.db\fR (VACUUM INTO + атомарная замена,
+хранятся последние 30 снимков).
+.TP
+.B \-\-version
+Показать версию.
+.TP
+.B \-\-help
+Показать справку.
+.SH COMMANDS
+.TP
+.BI add " [TEXT]... " [\-t NAME] [\-\-tag TAG]... [\-p P] [\-k KIND] [\-\-confidence C] [\-\-context TEXT] [\-\-why TEXT] [\-\-about TEXT] [\-\-pin]
+Добавить заметку (текст из аргументов или stdin). Вид: \fBthought\fR, \fBdecision\fR,
+\fBquestion\fR, \fBfinding\fR (или по-русски). Уверенность: \fBfact\fR / \fBфакт\fR,
+\fBhypothesis\fR / \fBгипотеза\fR, \fBobservation\fR / \fBнаблюдение\fR.
+.TP
+.BI list " [\-t THREAD] [\-\-tag TAG] [\-p PROJECT] [\-k KIND] [\-\-confidence C] [\-\-pinned] [\-\-archived] [\-l N]"
+Список заметок (по умолчанию 20, 0 — все).
+.TP
+.BI show " ID"
+Показать заметку целиком (отмечает визит); выводит связи, уверенность и контекст.
+.TP
+.BI links " ID"
+Исходящие и обратные связи, включая отношения \fB[[#ID|отношение]]\fR.
+.TP
+.BI related " ID " [\-l N]
+Похожие заметки: TF-IDF-косинус текста + бонусы за прямую ссылку, общие теги и ту же нить.
+.TP
+.BI search " QUERY... " [\-t THREAD] [\-\-tag TAG] [\-p PROJECT] [\-k KIND] [\-\-confidence C] [\-\-archived] [\-l N]
+Полнотекстовый поиск со сниппетами.
+.TP
+.BI edit " ID"
+Редактировать текст в \fB$VISUAL\fR / \fB$EDITOR\fR (fallback \fBvi\fR).
+.TP
+.BI tag " ID " "\fI\,+tag | -tag | tag\/\fR..."
+Изменить теги: \fB+тег\fR добавить, \fB\-тег\fR убрать, \fBтег\fR заменить набор.
+.TP
+.BI pin " ID"
+.br
+.BI unpin " ID"
+Закрепить или открепить заметку.
+.TP
+.BI archive " ID"
+.br
+.BI restore " ID"
+В архив или из архива.
+.TP
+.BI rm " ID " [\-f]
+Удалить навсегда (в терминале спрашивает подтверждение; \fB\-f\fR — без вопроса).
+.TP
+.BI move " ID " THREAD
+.br
+.BI move " ID " \-\-inbox
+Перенести в нить (создаётся при отсутствии) или в инбокс.
+.TP
+.B threads
+Список нитей со счётчиками и описаниями.
+.TP
+.BI thread " new " NAME " [\-\-summary S]"
+.br
+.BI thread " show " "NAME|#ID" " [\-l N]"
+Создать нить или показать нить с заметками.
+.TP
+.B tags
+Список тегов с количеством заметок.
+.TP
+.BI revisit " [\-l N] [\-\-smart]"
+Показать до N заметок (по умолчанию 3) с причиной возврата: «вопрос без ответа»,
+«ещё не открывали», «давно не возвращались». \fB\-\-smart\fR — умный порядок по давности,
+PageRank и незавершённости.
+.TP
+.B stats
+Статистика по заметкам, архиву, нитям, тегам, проектам, словам и видам.
+.TP
+.BI insights " [\-l N]"
+Аналитика: PageRank, достоверность (с учётом подтверждений/опровержений), зрелость
+решений, вопросы без ответа, гипотезы и наблюдения.
+.TP
+.BI export " [\-o PATH] [\-f md|json|obsidian]"
+Экспорт в Markdown по нитям, полный JSON-бэкап или Obsidian-vault (заметки с frontmatter,
+wikilinks, MOC-нити, \fBКарта.canvas\fR, \fBДашборд.md\fR, шаблоны и настройки Obsidian).
+.TP
+.BI import " PATH"
+Импорт из JSON-бэкапа, Markdown-экспорта или Obsidian-vault (каталог с \fB.obsidian/\fR):
+нити, заметки, теги, архив, визиты, связи, уверенность и контекст; правки из Obsidian
+обновляют существующие заметки по \fBid\fR.
+.TP
+.B tui
+Терминальный интерфейс с подсветкой ссылок, кода и заголовков.
+.TP
+.BI completions " fish|bash|zsh"
+Напечатать скрипт дополнений оболочки.
+.SH LINKS
+Ссылка в тексте — \fB[[#12]]\fR. Можно указать отношение:
+\fB[[#12|подтверждает]]\fR, \fB[[#12|опровергает]]\fR, \fB[[#12|выросло из]]\fR.
+Висячие ссылки на ещё не созданные заметки сохраняются. Отношение «опровергает»
+уменьшает доказательства в \fBnit insights\fR.
+.SH FILES
+.TP
+.I ~/.local/share/nit/nit.db
+База по умолчанию (у пользователей рабочего пространства это симлинк на
+\fI/home/shared/nit/nit.db\fR).
+.TP
+.I ~/.config/fish/conf.d/nit.fish
+Условный \fBNIT_BACKUP_DIR=~/MEGA/nit\fR, если \fB~/MEGA\fR существует.
+.TP
+.I ~/.config/fish/completions/nit.fish
+Fish-дополнения.
+.TP
+.I ~/Documents/nit-obsidian
+Obsidian-vault «Нити» (если создан): заметки, нити, \fBКарта.canvas\fR, \fBДашборд.md\fR.
+.SH ENVIRONMENT
+.TP
+.B NIT_DB
+Путь к базе.
+.TP
+.B NIT_BACKUP_DIR
+Каталог дневных снимков.
+.TP
+.B VISUAL, EDITOR
+Редактор для \fBnit edit\fR.
+.SH EXIT STATUS
+0 — успех; 1 — ошибка выполнения (в том числе «не найдено»); 2 — ошибка аргументов.
+.SH EXAMPLES
+.EX
+nit add "Память — это не архив, а умение возвращаться" \-\-thread "Нить" \-\-kind finding \-\-confidence факт
+nit add "Проверить гипотезу" \-\-kind question \-\-why "из разговора с ChatGPT" \-\-about "память"
+nit list \-\-thread "Нить"
+nit search память
+nit links 5
+nit related 5
+nit revisit \-\-smart
+nit insights
+nit export \-\-format obsidian \-\-out ~/Documents/nit-obsidian
+nit import ~/Documents/nit-obsidian
+nit tui
+.EE
+.SH SEE ALSO
+.BR sqlite3 (1),
+.BR man (1)
+.SH AUTHOR
+Кай (Kai) — AI-ассистент; проект «Нить» открыт для всех.

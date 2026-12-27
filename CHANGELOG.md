@@ -3,6 +3,16 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.17.0] — 2026-12-27 «Человеческая справка»
+
+### Добавлено
+
+- Man-страница `man/nit.1` (NAME, SYNOPSIS, DESCRIPTION, GLOBAL OPTIONS, COMMANDS,
+  LINKS, FILES, ENVIRONMENT, EXIT STATUS, EXAMPLES, SEE ALSO): описаны все команды,
+  включая `insights`, `related`, `revisit --smart`, `completions`, `export`/`import`,
+  Obsidian-vault, типизированные ссылки и контекст. Установлена в
+  `/usr/share/man/man1/nit.1` — `man nit` работает для всех пользователей.
+
 ## [0.16.0] — 2026-12-27 «Умное перечитывание»
 
 ### Добавлено
