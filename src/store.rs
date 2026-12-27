@@ -1,0 +1,1633 @@
+//! Хранилище «Нити»: SQLite + FTS5.
+
+use crate::error::{NitError, Result};
+use crate::format::words_count;
+use crate::model::{
+    Counts, Kind, NewNote, Note, NoteFilter, Scope, SearchHit, Stats, TagCount, Thread,
+    ThreadSummary, clean_name, clean_tag, normalize_key, query_tokens,
+};
+use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use std::path::Path;
+use std::time::Duration;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE threads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL UNIQUE,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id INTEGER REFERENCES threads(id) ON DELETE SET NULL,
+    body TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'thought'
+        CHECK (kind IN ('thought','decision','question','finding')),
+    project TEXT,
+    project_key TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0,1)),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    visits INTEGER NOT NULL DEFAULT 0,
+    last_visited_at TEXT
+);
+
+CREATE TABLE tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE note_tags (
+    note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (note_id, tag_id)
+);
+
+CREATE INDEX idx_notes_thread ON notes(thread_id);
+CREATE INDEX idx_notes_created ON notes(created_at);
+CREATE INDEX idx_notes_project ON notes(project_key);
+CREATE INDEX idx_notes_last_visited ON notes(last_visited_at);
+
+CREATE VIRTUAL TABLE notes_fts USING fts5(
+    body,
+    content='notes',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN
+    INSERT INTO notes_fts(rowid, body) VALUES (new.id, new.body);
+END;
+
+CREATE TRIGGER notes_ad AFTER DELETE ON notes BEGIN
+    INSERT INTO notes_fts(notes_fts, rowid, body) VALUES('delete', old.id, old.body);
+END;
+
+CREATE TRIGGER notes_au AFTER UPDATE OF body ON notes BEGIN
+    INSERT INTO notes_fts(notes_fts, rowid, body) VALUES('delete', old.id, old.body);
+    INSERT INTO notes_fts(rowid, body) VALUES (new.id, new.body);
+END;
+"#;
+
+const NOTE_COLUMNS: &str = "n.id, n.body, n.kind, n.thread_id, th.name, n.project, n.pinned, \
+     n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at";
+
+const NOTE_SELECT: &str = "SELECT n.id, n.body, n.kind, n.thread_id, th.name, n.project, n.pinned, \
+     n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at \
+     FROM notes n LEFT JOIN threads th ON th.id = n.thread_id";
+
+/// Хранилище заметок.
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Открыть (или создать) базу по пути.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::from_connection(conn)
+    }
+
+    /// Открыть базу в памяти (для тестов и экспериментов).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(mut conn: Connection) -> Result<Self> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // WAL для файловых баз; для :memory: SQLite сам вернёт "memory".
+        let _ = conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()));
+        Self::migrate(&mut conn)?;
+        Ok(Self { conn })
+    }
+
+    fn migrate(conn: &mut Connection) -> Result<()> {
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version == 0 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA_V1)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        } else if version > SCHEMA_VERSION {
+            return Err(NitError::Other(format!(
+                "база создана более новой версией nit (схема {version}, поддерживается {SCHEMA_VERSION})"
+            )));
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Заметки
+    // ------------------------------------------------------------------
+
+    /// Добавить заметку. Несуществующая нить создаётся автоматически.
+    pub fn add_note(&mut self, new: &NewNote, now: DateTime<Utc>) -> Result<Note> {
+        let body = validate_body(&new.body)?;
+        let project = new
+            .project
+            .as_deref()
+            .map(clean_name)
+            .filter(|s| !s.is_empty());
+        let project_key = project.as_deref().map(normalize_key);
+        let tags = normalize_tags(&new.tags)?;
+
+        let tx = self.conn.transaction()?;
+        let thread_id = match new.thread.as_deref() {
+            Some(name) => Some(ensure_thread_conn(&tx, name, now)?),
+            None => None,
+        };
+        tx.execute(
+            "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                thread_id,
+                body,
+                new.kind.as_str(),
+                project,
+                project_key,
+                new.pinned as i64,
+                ts(now),
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        for tag in &tags {
+            attach_tag(&tx, id, tag)?;
+        }
+        tx.commit()?;
+        self.get_note(id)
+    }
+
+    /// Получить заметку по id (без отметки визита).
+    pub fn get_note(&self, id: i64) -> Result<Note> {
+        let mut note = self
+            .conn
+            .query_row(
+                &format!("{NOTE_SELECT} WHERE n.id = ?1"),
+                [id],
+                note_from_row,
+            )
+            .optional()?
+            .ok_or(NitError::NoteNotFound(id))?;
+        note.tags = self.load_tags(id)?;
+        Ok(note)
+    }
+
+    /// Список заметок по фильтру.
+    pub fn list_notes(&self, filter: &NoteFilter) -> Result<Vec<Note>> {
+        let mut sql = format!("{NOTE_SELECT} WHERE 1=1");
+        let mut params = Vec::new();
+        self.push_note_filters(&mut sql, &mut params, "n", filter)?;
+        sql.push_str(" ORDER BY n.pinned DESC, n.created_at DESC, n.id DESC");
+        if let Some(limit) = filter.limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), note_from_row)?;
+        let mut notes = Vec::new();
+        for row in rows {
+            let mut note = row?;
+            note.tags = self.load_tags(note.id)?;
+            notes.push(note);
+        }
+        Ok(notes)
+    }
+
+    /// Отметить визит: увеличить счётчик и записать время.
+    pub fn mark_visited(&mut self, id: i64, now: DateTime<Utc>) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE notes SET visits = visits + 1, last_visited_at = ?1 WHERE id = ?2",
+            params![ts(now), id],
+        )?;
+        if changed == 0 {
+            return Err(NitError::NoteNotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Получить заметку и отметить визит.
+    pub fn show_note(&mut self, id: i64, now: DateTime<Utc>) -> Result<Note> {
+        self.mark_visited(id, now)?;
+        self.get_note(id)
+    }
+
+    /// Заменить текст заметки.
+    pub fn update_body(&mut self, id: i64, body: &str, now: DateTime<Utc>) -> Result<Note> {
+        let body = validate_body(body)?;
+        let changed = self.conn.execute(
+            "UPDATE notes SET body = ?1, updated_at = ?2 WHERE id = ?3",
+            params![body, ts(now), id],
+        )?;
+        if changed == 0 {
+            return Err(NitError::NoteNotFound(id));
+        }
+        self.bump_thread_of_note(id, now)?;
+        self.get_note(id)
+    }
+
+    /// Закрепить или открепить заметку.
+    pub fn set_pinned(&mut self, id: i64, pinned: bool, now: DateTime<Utc>) -> Result<Note> {
+        self.set_flag(id, "pinned", pinned, now)?;
+        self.get_note(id)
+    }
+
+    /// Убрать заметку в архив или вернуть из архива.
+    pub fn set_archived(&mut self, id: i64, archived: bool, now: DateTime<Utc>) -> Result<Note> {
+        self.set_flag(id, "archived", archived, now)?;
+        self.get_note(id)
+    }
+
+    fn set_flag(&mut self, id: i64, column: &str, value: bool, now: DateTime<Utc>) -> Result<()> {
+        debug_assert!(column == "pinned" || column == "archived");
+        let sql = format!("UPDATE notes SET {column} = ?1, updated_at = ?2 WHERE id = ?3");
+        let changed = self
+            .conn
+            .execute(&sql, params![value as i64, ts(now), id])?;
+        if changed == 0 {
+            return Err(NitError::NoteNotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Удалить заметку навсегда. Осиротевшие теги вычищаются.
+    pub fn delete_note(&mut self, id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let thread_id: Option<Option<i64>> = tx
+            .query_row("SELECT thread_id FROM notes WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(thread_id) = thread_id else {
+            return Err(NitError::NoteNotFound(id));
+        };
+        tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        cleanup_tags(&tx)?;
+        if let Some(tid) = thread_id {
+            touch_thread(&tx, tid, Utc::now())?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Перенести заметку в нить (`Some(name)`, создаётся при отсутствии) или в инбокс (`None`).
+    pub fn move_note(&mut self, id: i64, thread: Option<&str>, now: DateTime<Utc>) -> Result<Note> {
+        let note = self.get_note(id)?;
+        let old_thread = note.thread_id;
+
+        let tx = self.conn.transaction()?;
+        let new_thread = match thread {
+            Some(name) => Some(ensure_thread_conn(&tx, name, now)?),
+            None => None,
+        };
+        tx.execute(
+            "UPDATE notes SET thread_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_thread, ts(now), id],
+        )?;
+        if let Some(tid) = old_thread
+            && Some(tid) != new_thread
+        {
+            touch_thread(&tx, tid, now)?;
+        }
+        if let Some(tid) = new_thread {
+            touch_thread(&tx, tid, now)?;
+        }
+        tx.commit()?;
+        self.get_note(id)
+    }
+
+    fn bump_thread_of_note(&self, note_id: i64, now: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET updated_at = ?1 WHERE id = (SELECT thread_id FROM notes WHERE id = ?2)",
+            params![ts(now), note_id],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Теги
+    // ------------------------------------------------------------------
+
+    /// Заменить набор тегов заметки.
+    pub fn replace_tags(&mut self, id: i64, tags: &[String], now: DateTime<Utc>) -> Result<Note> {
+        let tags = normalize_tags(tags)?;
+        let tx = self.conn.transaction()?;
+        ensure_note_exists(&tx, id)?;
+        tx.execute("DELETE FROM note_tags WHERE note_id = ?1", [id])?;
+        for tag in &tags {
+            attach_tag(&tx, id, tag)?;
+        }
+        cleanup_tags(&tx)?;
+        tx.execute(
+            "UPDATE notes SET updated_at = ?1 WHERE id = ?2",
+            params![ts(now), id],
+        )?;
+        tx.commit()?;
+        self.get_note(id)
+    }
+
+    /// Добавить теги к заметке.
+    pub fn add_tags(&mut self, id: i64, tags: &[String], now: DateTime<Utc>) -> Result<Note> {
+        let tags = normalize_tags(tags)?;
+        let tx = self.conn.transaction()?;
+        ensure_note_exists(&tx, id)?;
+        for tag in &tags {
+            attach_tag(&tx, id, tag)?;
+        }
+        tx.execute(
+            "UPDATE notes SET updated_at = ?1 WHERE id = ?2",
+            params![ts(now), id],
+        )?;
+        tx.commit()?;
+        self.get_note(id)
+    }
+
+    /// Убрать теги с заметки.
+    pub fn remove_tags(&mut self, id: i64, tags: &[String], now: DateTime<Utc>) -> Result<Note> {
+        let keys: Vec<String> = tags
+            .iter()
+            .map(|t| clean_tag(t).map(|c| normalize_key(&c)))
+            .collect::<Result<Vec<_>>>()?;
+        let tx = self.conn.transaction()?;
+        ensure_note_exists(&tx, id)?;
+        for key in &keys {
+            tx.execute(
+                "DELETE FROM note_tags WHERE note_id = ?1 AND tag_id IN (SELECT id FROM tags WHERE name_key = ?2)",
+                params![id, key],
+            )?;
+        }
+        cleanup_tags(&tx)?;
+        tx.execute(
+            "UPDATE notes SET updated_at = ?1 WHERE id = ?2",
+            params![ts(now), id],
+        )?;
+        tx.commit()?;
+        self.get_note(id)
+    }
+
+    /// Все теги активных заметок с количеством.
+    pub fn list_tags(&self) -> Result<Vec<TagCount>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tg.name, COUNT(n.id) AS cnt \
+             FROM tags tg \
+             JOIN note_tags nt ON nt.tag_id = tg.id \
+             JOIN notes n ON n.id = nt.note_id AND n.archived = 0 \
+             GROUP BY tg.id \
+             ORDER BY cnt DESC, tg.name_key ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TagCount {
+                name: row.get(0)?,
+                count: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn load_tags(&self, note_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tg.name FROM tags tg \
+             JOIN note_tags nt ON nt.tag_id = tg.id \
+             WHERE nt.note_id = ?1 \
+             ORDER BY tg.name_key ASC",
+        )?;
+        let rows = stmt.query_map([note_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    // ------------------------------------------------------------------
+    // Нити
+    // ------------------------------------------------------------------
+
+    /// Создать нить. Имя уникально без учёта регистра (Unicode).
+    pub fn create_thread(
+        &mut self,
+        name: &str,
+        summary: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Thread> {
+        let clean = clean_name(name);
+        if clean.is_empty() {
+            return Err(NitError::EmptyThreadName);
+        }
+        let key = normalize_key(&clean);
+        if self.thread_exists(&key)? {
+            return Err(NitError::ThreadExists(clean));
+        }
+        let summary = summary.trim();
+        self.conn.execute(
+            "INSERT INTO threads (name, name_key, summary, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![clean, key, summary, ts(now)],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.thread_by_id(id)
+    }
+
+    /// Найти нить по имени или `#ID`.
+    pub fn get_thread(&self, key: &str) -> Result<Thread> {
+        self.resolve_thread_id(key)?
+            .map(|id| self.thread_by_id(id))
+            .unwrap_or_else(|| Err(NitError::ThreadNotFound(key.to_string())))
+    }
+
+    fn thread_by_id(&self, id: i64) -> Result<Thread> {
+        self.conn
+            .query_row(
+                "SELECT id, name, summary, created_at, updated_at FROM threads WHERE id = ?1",
+                [id],
+                thread_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| NitError::ThreadNotFound(format!("#{id}")))
+    }
+
+    fn thread_exists(&self, key: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row("SELECT id FROM threads WHERE name_key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    fn resolve_thread_id(&self, key: &str) -> Result<Option<i64>> {
+        let cleaned = clean_name(key);
+        let name_key = normalize_key(&cleaned);
+        let by_name: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM threads WHERE name_key = ?1",
+                [&name_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if by_name.is_some() {
+            return Ok(by_name);
+        }
+        let numeric = cleaned.trim_start_matches('#');
+        if let Ok(id) = numeric.parse::<i64>() {
+            let exists: Option<i64> = self
+                .conn
+                .query_row("SELECT id FROM threads WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            return Ok(exists);
+        }
+        Ok(None)
+    }
+
+    /// Все нити со счётчиками.
+    pub fn list_threads(&self) -> Result<Vec<ThreadSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.name, t.summary, t.created_at, t.updated_at, \
+                 (SELECT COUNT(*) FROM notes n WHERE n.thread_id = t.id AND n.archived = 0), \
+                 (SELECT COUNT(*) FROM notes n WHERE n.thread_id = t.id AND n.archived = 1), \
+                 (SELECT MAX(n.updated_at) FROM notes n WHERE n.thread_id = t.id) \
+             FROM threads t ORDER BY t.name_key ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let last_note: Option<String> = row.get(7)?;
+            Ok((
+                thread_from_row(row)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                last_note,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (thread, note_count, archived_count, last_note) = row?;
+            out.push(ThreadSummary {
+                thread,
+                note_count,
+                archived_count,
+                last_note_at: last_note.as_deref().map(parse_dt).transpose()?,
+            });
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------
+    // Поиск
+    // ------------------------------------------------------------------
+
+    /// Полнотекстовый поиск с учётом фильтров.
+    pub fn search(
+        &self,
+        query: &str,
+        filter: &NoteFilter,
+        limit: Option<usize>,
+    ) -> Result<Vec<SearchHit>> {
+        let tokens = query_tokens(query);
+        if tokens.is_empty() {
+            return Err(NitError::EmptyQuery);
+        }
+        let all_long = tokens.iter().all(|t| t.chars().count() >= 3);
+        if all_long {
+            self.search_fts(&tokens, filter, limit)
+        } else {
+            self.search_short(&tokens, filter, limit)
+        }
+    }
+
+    fn search_fts(
+        &self,
+        tokens: &[String],
+        filter: &NoteFilter,
+        limit: Option<usize>,
+    ) -> Result<Vec<SearchHit>> {
+        let match_expr = tokens
+            .iter()
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+
+        let mut sql = format!(
+            "SELECT {NOTE_COLUMNS}, snippet(notes_fts, 0, '[', ']', '…', 32) AS snip \
+             FROM notes_fts JOIN notes n ON n.id = notes_fts.rowid \
+             LEFT JOIN threads th ON th.id = n.thread_id \
+             WHERE notes_fts MATCH ?"
+        );
+        let mut params: Vec<Value> = vec![Value::Text(match_expr)];
+        self.push_note_filters(&mut sql, &mut params, "n", filter)?;
+        sql.push_str(" ORDER BY bm25(notes_fts), n.created_at DESC, n.id DESC");
+        if let Some(limit) = limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            let note = note_from_row(row)?;
+            let snip: String = row.get(12)?;
+            Ok((note, snip))
+        })?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let (mut note, snip) = row?;
+            note.tags = self.load_tags(note.id)?;
+            hits.push(SearchHit {
+                note,
+                snippet: crate::format::collapse_ws(&snip),
+            });
+        }
+        Ok(hits)
+    }
+
+    fn search_short(
+        &self,
+        tokens: &[String],
+        filter: &NoteFilter,
+        limit: Option<usize>,
+    ) -> Result<Vec<SearchHit>> {
+        let filter = NoteFilter {
+            limit: None,
+            ..filter.clone()
+        };
+        let notes = self.list_notes(&filter)?;
+        let mut hits = Vec::new();
+        for note in notes {
+            let folded = note.body.to_lowercase();
+            if tokens.iter().all(|t| folded.contains(t)) {
+                let snippet = make_snippet(&note.body, tokens);
+                hits.push(SearchHit { note, snippet });
+                if let Some(limit) = limit
+                    && hits.len() >= limit
+                {
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    fn push_note_filters(
+        &self,
+        sql: &mut String,
+        params: &mut Vec<Value>,
+        alias: &str,
+        filter: &NoteFilter,
+    ) -> Result<()> {
+        match filter.scope {
+            Scope::Active => sql.push_str(&format!(" AND {alias}.archived = 0")),
+            Scope::Archived => sql.push_str(&format!(" AND {alias}.archived = 1")),
+            Scope::All => {}
+        }
+        if let Some(thread) = &filter.thread {
+            let tid = self
+                .resolve_thread_id(thread)?
+                .ok_or_else(|| NitError::ThreadNotFound(thread.clone()))?;
+            sql.push_str(&format!(" AND {alias}.thread_id = ?"));
+            params.push(Value::Integer(tid));
+        }
+        if let Some(tag) = &filter.tag {
+            let key = normalize_key(&clean_tag(tag)?);
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM note_tags nt JOIN tags tg ON tg.id = nt.tag_id \
+                  WHERE nt.note_id = {alias}.id AND tg.name_key = ?)"
+            ));
+            params.push(Value::Text(key));
+        }
+        if let Some(project) = &filter.project {
+            sql.push_str(&format!(" AND {alias}.project_key = ?"));
+            params.push(Value::Text(normalize_key(project)));
+        }
+        if let Some(kind) = filter.kind {
+            sql.push_str(&format!(" AND {alias}.kind = ?"));
+            params.push(Value::Text(kind.as_str().to_string()));
+        }
+        if let Some(pinned) = filter.pinned {
+            if pinned {
+                sql.push_str(&format!(" AND {alias}.pinned = 1"));
+            } else {
+                sql.push_str(&format!(" AND {alias}.pinned = 0"));
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Перечитывание
+    // ------------------------------------------------------------------
+
+    /// Активные заметки в порядке «к которым давно не возвращались».
+    pub fn revisit_candidates(&self, limit: Option<usize>) -> Result<Vec<Note>> {
+        let mut sql = format!(
+            "{NOTE_SELECT} WHERE n.archived = 0 \
+             ORDER BY COALESCE(n.last_visited_at, '') ASC, n.created_at ASC, n.id ASC"
+        );
+        if let Some(limit) = limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], note_from_row)?;
+        let mut notes = Vec::new();
+        for row in rows {
+            let mut note = row?;
+            note.tags = self.load_tags(note.id)?;
+            notes.push(note);
+        }
+        Ok(notes)
+    }
+
+    /// Показать до `limit` самых «забытых» заметок и отметить их визит.
+    pub fn revisit(&mut self, limit: usize, now: DateTime<Utc>) -> Result<Vec<Note>> {
+        let candidates = self.revisit_candidates(Some(limit))?;
+        let mut out = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            out.push(self.show_note(candidate.id, now)?);
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------
+    // Сводки
+    // ------------------------------------------------------------------
+
+    /// Счётчики для боковой панели TUI.
+    pub fn counts(&self) -> Result<Counts> {
+        let counts = self.conn.query_row(
+            "SELECT \
+                COALESCE(SUM(CASE WHEN archived = 0 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN archived = 0 AND thread_id IS NULL THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN archived = 0 AND pinned = 1 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN archived = 1 THEN 1 ELSE 0 END), 0) \
+             FROM notes",
+            [],
+            |row| {
+                Ok(Counts {
+                    active: row.get(0)?,
+                    inbox: row.get(1)?,
+                    pinned: row.get(2)?,
+                    archived: row.get(3)?,
+                })
+            },
+        )?;
+        Ok(counts)
+    }
+
+    /// Статистика по всем заметкам.
+    pub fn stats(&self, now: DateTime<Utc>) -> Result<Stats> {
+        let counts = self.counts()?;
+        let threads: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM threads", [], |row| row.get(0))?;
+        let tags: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM tags", [], |row| row.get(0))?;
+        let projects: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT project_key) FROM notes WHERE project_key IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT body, kind, created_at FROM notes")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+
+        let start_today = local_midnight_utc(now);
+        let week_ago = now - chrono::Duration::days(7);
+        let mut words = 0i64;
+        let mut by_kind: Vec<(Kind, i64)> = Kind::ALL.iter().map(|k| (*k, 0)).collect();
+        let mut notes_today = 0i64;
+        let mut notes_week = 0i64;
+        let mut oldest: Option<DateTime<Utc>> = None;
+        let mut newest: Option<DateTime<Utc>> = None;
+
+        for row in rows {
+            let (body, kind_str, created_str) = row?;
+            words += words_count(&body);
+            if let Ok(kind) = kind_str.parse::<Kind>()
+                && let Some(entry) = by_kind.iter_mut().find(|(k, _)| *k == kind)
+            {
+                entry.1 += 1;
+            }
+            let created = parse_dt(&created_str)?;
+            if created >= start_today {
+                notes_today += 1;
+            }
+            if created >= week_ago {
+                notes_week += 1;
+            }
+            if oldest.is_none_or(|o| created < o) {
+                oldest = Some(created);
+            }
+            if newest.is_none_or(|n| created > n) {
+                newest = Some(created);
+            }
+        }
+
+        Ok(Stats {
+            notes_total: counts.active + counts.archived,
+            notes_active: counts.active,
+            notes_archived: counts.archived,
+            notes_pinned: counts.pinned,
+            threads,
+            tags,
+            projects,
+            words,
+            by_kind,
+            notes_today,
+            notes_week,
+            oldest,
+            newest,
+        })
+    }
+}
+
+// ----------------------------------------------------------------------
+// Вспомогательные функции
+// ----------------------------------------------------------------------
+
+fn ts(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })
+}
+
+fn parse_kind(s: &str) -> rusqlite::Result<Kind> {
+    s.parse::<Kind>().map_err(|_| {
+        rusqlite::Error::InvalidColumnType(0, "kind".to_string(), rusqlite::types::Type::Text)
+    })
+}
+
+fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
+    let kind_str: String = row.get(2)?;
+    let pinned: i64 = row.get(6)?;
+    let archived: i64 = row.get(7)?;
+    let created_at = parse_dt(&row.get::<_, String>(8)?)?;
+    let updated_at = parse_dt(&row.get::<_, String>(9)?)?;
+    let last_visited: Option<String> = row.get(11)?;
+    Ok(Note {
+        id: row.get(0)?,
+        body: row.get(1)?,
+        kind: parse_kind(&kind_str)?,
+        thread_id: row.get(3)?,
+        thread: row.get(4)?,
+        project: row.get(5)?,
+        tags: Vec::new(),
+        pinned: pinned != 0,
+        archived: archived != 0,
+        created_at,
+        updated_at,
+        visits: row.get(10)?,
+        last_visited_at: last_visited.as_deref().map(parse_dt).transpose()?,
+    })
+}
+
+fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
+    Ok(Thread {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        summary: row.get(2)?,
+        created_at: parse_dt(&row.get::<_, String>(3)?)?,
+        updated_at: parse_dt(&row.get::<_, String>(4)?)?,
+    })
+}
+
+fn validate_body(body: &str) -> Result<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(NitError::EmptyNote);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_tags(tags: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for raw in tags {
+        let clean = clean_tag(raw)?;
+        let key = normalize_key(&clean);
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(clean);
+        }
+    }
+    Ok(out)
+}
+
+fn attach_tag(conn: &Connection, note_id: i64, tag: &str) -> Result<()> {
+    let key = normalize_key(tag);
+    let existing: Option<i64> = conn
+        .query_row("SELECT id FROM tags WHERE name_key = ?1", [&key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let tag_id = match existing {
+        Some(id) => id,
+        None => {
+            conn.execute(
+                "INSERT INTO tags (name, name_key) VALUES (?1, ?2)",
+                params![tag, key],
+            )?;
+            conn.last_insert_rowid()
+        }
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO note_tags (note_id, tag_id) VALUES (?1, ?2)",
+        params![note_id, tag_id],
+    )?;
+    Ok(())
+}
+
+fn cleanup_tags(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM tags WHERE NOT EXISTS (SELECT 1 FROM note_tags nt WHERE nt.tag_id = tags.id)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn ensure_note_exists(conn: &Connection, id: i64) -> Result<()> {
+    let found: Option<i64> = conn
+        .query_row("SELECT id FROM notes WHERE id = ?1", [id], |row| row.get(0))
+        .optional()?;
+    if found.is_none() {
+        return Err(NitError::NoteNotFound(id));
+    }
+    Ok(())
+}
+
+fn ensure_thread_conn(conn: &Connection, name: &str, now: DateTime<Utc>) -> Result<i64> {
+    let clean = clean_name(name);
+    if clean.is_empty() {
+        return Err(NitError::EmptyThreadName);
+    }
+    let key = normalize_key(&clean);
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM threads WHERE name_key = ?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        touch_thread(conn, id, now)?;
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO threads (name, name_key, summary, created_at, updated_at) VALUES (?1, ?2, '', ?3, ?3)",
+        params![clean, key, ts(now)],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn touch_thread(conn: &Connection, id: i64, now: DateTime<Utc>) -> Result<()> {
+    conn.execute(
+        "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+        params![ts(now), id],
+    )?;
+    Ok(())
+}
+
+fn local_midnight_utc(now: DateTime<Utc>) -> DateTime<Utc> {
+    let local = now.with_timezone(&Local);
+    let naive = local
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("полночь всегда существует");
+    naive
+        .and_local_timezone(Local)
+        .single()
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| now - chrono::Duration::seconds(now.second() as i64))
+}
+
+/// Понизить регистр посимвольно (длина в символах сохраняется) — для сниппетов.
+fn fold_chars(s: &str) -> Vec<char> {
+    s.chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
+}
+
+/// Сниппет для случая коротких токенов: `…текст [совпадение] текст…`.
+fn make_snippet(body: &str, tokens: &[String]) -> String {
+    let collapsed = crate::format::collapse_ws(body);
+    let original: Vec<char> = collapsed.chars().collect();
+    let folded = fold_chars(&collapsed);
+    let folded_tokens: Vec<Vec<char>> = tokens.iter().map(|t| fold_chars(t)).collect();
+
+    let mut found: Option<(usize, usize)> = None;
+    'outer: for (i, _) in folded.iter().enumerate() {
+        for token in &folded_tokens {
+            if !token.is_empty()
+                && folded.len() >= i + token.len()
+                && folded[i..i + token.len()] == token[..]
+            {
+                found = Some((i, token.len()));
+                break 'outer;
+            }
+        }
+    }
+
+    let Some((pos, len)) = found else {
+        return crate::format::truncate_chars(&collapsed, 90);
+    };
+
+    let radius = 36usize;
+    let start = pos.saturating_sub(radius);
+    let end = (pos + len + radius).min(original.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&original[start..pos]);
+    out.push('[');
+    out.extend(&original[pos..pos + len]);
+    out.push(']');
+    out.extend(&original[pos + len..end]);
+    if end < original.len() {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::clean_tag;
+    use chrono::TimeZone;
+
+    fn at(day: u32, hour: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap()
+    }
+
+    fn add(store: &mut Store, body: &str, day: u32) -> Note {
+        store
+            .add_note(&NewNote::new(body), at(day, 12))
+            .expect("заметка добавляется")
+    }
+
+    #[test]
+    fn add_and_get_note() {
+        let mut store = Store::open_in_memory().unwrap();
+        let new = NewNote::new("  Первая мысль  ")
+            .thread("Память")
+            .project("Nit")
+            .kind(Kind::Decision)
+            .tags(["Память", "#память", "агенты"])
+            .pinned(true);
+        let note = store.add_note(&new, at(27, 15)).unwrap();
+        assert_eq!(note.id, 1);
+        assert_eq!(note.body, "Первая мысль");
+        assert_eq!(note.thread.as_deref(), Some("Память"));
+        assert_eq!(note.project.as_deref(), Some("Nit"));
+        assert_eq!(note.kind, Kind::Decision);
+        assert_eq!(note.tags, vec!["агенты", "Память"]);
+        assert!(note.pinned);
+        assert!(!note.archived);
+        assert_eq!(note.created_at, at(27, 15));
+        assert_eq!(note.visits, 0);
+        assert!(note.last_visited_at.is_none());
+
+        let loaded = store.get_note(1).unwrap();
+        assert_eq!(loaded, note);
+        assert_eq!(
+            store.get_note(99).unwrap_err().to_string(),
+            "заметка #99 не найдена"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_note() {
+        let mut store = Store::open_in_memory().unwrap();
+        let err = store
+            .add_note(&NewNote::new("   \n  "), at(27, 12))
+            .unwrap_err();
+        assert!(matches!(err, NitError::EmptyNote));
+    }
+
+    #[test]
+    fn thread_is_created_and_reused_case_insensitively() {
+        let mut store = Store::open_in_memory().unwrap();
+        let a = store
+            .add_note(&NewNote::new("раз").thread("Память"), at(27, 10))
+            .unwrap();
+        let b = store
+            .add_note(&NewNote::new("два").thread("  память "), at(27, 11))
+            .unwrap();
+        assert_eq!(a.thread_id, b.thread_id);
+        assert_eq!(b.thread.as_deref(), Some("Память"));
+        let threads = store.list_threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].note_count, 2);
+
+        let err = store.create_thread("ПАМЯТЬ", "", at(27, 12)).unwrap_err();
+        assert!(matches!(err, NitError::ThreadExists(_)));
+        assert!(matches!(
+            store.create_thread("   ", "", at(27, 12)).unwrap_err(),
+            NitError::EmptyThreadName
+        ));
+    }
+
+    #[test]
+    fn get_thread_by_name_and_id() {
+        let mut store = Store::open_in_memory().unwrap();
+        let t = store
+            .create_thread("Начало", "Первая нить", at(27, 10))
+            .unwrap();
+        assert_eq!(t.summary, "Первая нить");
+        assert_eq!(store.get_thread("начало").unwrap().id, t.id);
+        assert_eq!(store.get_thread("#1").unwrap().id, t.id);
+        assert_eq!(store.get_thread("1").unwrap().id, t.id);
+        assert!(matches!(
+            store.get_thread("нет такой").unwrap_err(),
+            NitError::ThreadNotFound(_)
+        ));
+    }
+
+    #[test]
+    fn list_filters_and_order() {
+        let mut store = Store::open_in_memory().unwrap();
+        let n1 = store
+            .add_note(
+                &NewNote::new("первая")
+                    .thread("Работа")
+                    .kind(Kind::Thought)
+                    .tags(["тег1"]),
+                at(25, 10),
+            )
+            .unwrap();
+        let n2 = store
+            .add_note(
+                &NewNote::new("вторая")
+                    .thread("Дом")
+                    .project("Nit")
+                    .kind(Kind::Question)
+                    .pinned(true),
+                at(26, 10),
+            )
+            .unwrap();
+        let n3 = store
+            .add_note(&NewNote::new("третья").tags(["тег1", "тег2"]), at(27, 10))
+            .unwrap();
+
+        let all = store.list_notes(&NoteFilter::active()).unwrap();
+        // Закреплённая — первой, дальше по убыванию даты.
+        assert_eq!(
+            all.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![n2.id, n3.id, n1.id]
+        );
+        assert_eq!(
+            store
+                .list_notes(&NoteFilter {
+                    pinned: Some(true),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_notes(&NoteFilter {
+                    thread: Some("работа".into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![n1.id]
+        );
+        assert_eq!(
+            store
+                .list_notes(&NoteFilter {
+                    tag: Some("#ТЕГ1".into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .list_notes(&NoteFilter {
+                    project: Some("nit".into()),
+                    ..Default::default()
+                })
+                .unwrap()[0]
+                .id,
+            n2.id
+        );
+        assert_eq!(
+            store
+                .list_notes(&NoteFilter {
+                    kind: Some(Kind::Question),
+                    ..Default::default()
+                })
+                .unwrap()[0]
+                .id,
+            n2.id
+        );
+        assert_eq!(
+            store
+                .list_notes(&NoteFilter {
+                    limit: Some(2),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(matches!(
+            store.list_notes(&NoteFilter {
+                thread: Some("нет".into()),
+                ..Default::default()
+            }),
+            Err(NitError::ThreadNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn archive_scope_and_flags() {
+        let mut store = Store::open_in_memory().unwrap();
+        let n = add(&mut store, "заметка", 27);
+        assert!(store.set_pinned(n.id, true, at(27, 13)).unwrap().pinned);
+        let archived = store.set_archived(n.id, true, at(27, 13)).unwrap();
+        assert!(archived.archived);
+        assert!(store.list_notes(&NoteFilter::active()).unwrap().is_empty());
+        assert_eq!(store.list_notes(&NoteFilter::archived()).unwrap().len(), 1);
+        assert_eq!(store.list_notes(&NoteFilter::all()).unwrap().len(), 1);
+        assert_eq!(store.counts().unwrap().archived, 1);
+        assert_eq!(store.counts().unwrap().active, 0);
+        let restored = store.set_archived(n.id, false, at(27, 14)).unwrap();
+        assert!(!restored.archived);
+        assert!(matches!(
+            store.set_pinned(99, true, at(27, 14)).unwrap_err(),
+            NitError::NoteNotFound(99)
+        ));
+    }
+
+    #[test]
+    fn visits_are_tracked() {
+        let mut store = Store::open_in_memory().unwrap();
+        let n = add(&mut store, "заметка", 27);
+        store.mark_visited(n.id, at(27, 13)).unwrap();
+        store.mark_visited(n.id, at(27, 14)).unwrap();
+        let shown = store.show_note(n.id, at(27, 15)).unwrap();
+        assert_eq!(shown.visits, 3);
+        assert_eq!(shown.last_visited_at, Some(at(27, 15)));
+        assert!(matches!(
+            store.mark_visited(42, at(27, 15)).unwrap_err(),
+            NitError::NoteNotFound(42)
+        ));
+    }
+
+    #[test]
+    fn update_body_and_triggers() {
+        let mut store = Store::open_in_memory().unwrap();
+        let n = add(&mut store, "старый текст про память", 27);
+        assert_eq!(
+            store
+                .search("память", &NoteFilter::active(), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        let updated = store
+            .update_body(n.id, "новый текст про нить", at(27, 13))
+            .unwrap();
+        assert_eq!(updated.body, "новый текст про нить");
+        assert_eq!(updated.created_at, n.created_at);
+        assert_eq!(updated.updated_at, at(27, 13));
+        assert!(
+            store
+                .search("память", &NoteFilter::active(), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .search("нить", &NoteFilter::active(), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(
+            store.update_body(n.id, "  ", at(27, 13)).unwrap_err(),
+            NitError::EmptyNote
+        ));
+        assert!(matches!(
+            store.update_body(99, "текст", at(27, 13)).unwrap_err(),
+            NitError::NoteNotFound(99)
+        ));
+    }
+
+    #[test]
+    fn tags_operations_and_cleanup() {
+        let mut store = Store::open_in_memory().unwrap();
+        let n = add(&mut store, "заметка", 27);
+        let with_tags = store
+            .add_tags(n.id, &["Альфа".into(), "бета".into()], at(27, 13))
+            .unwrap();
+        assert_eq!(with_tags.tags, vec!["Альфа", "бета"]);
+        let removed = store
+            .remove_tags(n.id, &["альфа".into()], at(27, 14))
+            .unwrap();
+        assert_eq!(removed.tags, vec!["бета"]);
+        let replaced = store
+            .replace_tags(n.id, &["#гамма".into(), "Бета".into()], at(27, 15))
+            .unwrap();
+        // Написание уже существующего тега сохраняется («бета»).
+        assert_eq!(replaced.tags, vec!["бета", "гамма"]);
+
+        // Тег «альфа» больше не используется — вычищен.
+        let tags = store.list_tags().unwrap();
+        let names: Vec<_> = tags.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["бета", "гамма"]);
+        assert!(tags.iter().all(|t| t.count == 1));
+
+        assert_eq!(
+            clean_tag("  ##Тег  с  пробелом ").unwrap(),
+            "Тег с пробелом"
+        );
+        assert!(matches!(clean_tag(" # ").unwrap_err(), NitError::EmptyTag));
+    }
+
+    #[test]
+    fn delete_note_cascades() {
+        let mut store = Store::open_in_memory().unwrap();
+        let n = store
+            .add_note(
+                &NewNote::new("удалить меня").thread("Т").tags(["тег"]),
+                at(27, 10),
+            )
+            .unwrap();
+        assert_eq!(store.list_tags().unwrap().len(), 1);
+        store.delete_note(n.id).unwrap();
+        assert!(matches!(
+            store.get_note(n.id).unwrap_err(),
+            NitError::NoteNotFound(_)
+        ));
+        assert!(store.list_tags().unwrap().is_empty());
+        assert!(
+            store
+                .search("удалить", &NoteFilter::all(), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            store.delete_note(n.id).unwrap_err(),
+            NitError::NoteNotFound(_)
+        ));
+        // Нить остаётся, но пустая.
+        let threads = store.list_threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].note_count, 0);
+    }
+
+    #[test]
+    fn move_note_between_threads_and_inbox() {
+        let mut store = Store::open_in_memory().unwrap();
+        let n = add(&mut store, "заметка", 27);
+        assert!(n.thread_id.is_none());
+        let moved = store.move_note(n.id, Some("Работа"), at(27, 13)).unwrap();
+        assert_eq!(moved.thread.as_deref(), Some("Работа"));
+        let moved2 = store.move_note(n.id, Some("Дом"), at(27, 14)).unwrap();
+        assert_eq!(moved2.thread.as_deref(), Some("Дом"));
+        assert_eq!(store.counts().unwrap().inbox, 0);
+        let inbox = store.move_note(n.id, None, at(27, 15)).unwrap();
+        assert!(inbox.thread_id.is_none());
+        assert_eq!(store.counts().unwrap().inbox, 1);
+        assert_eq!(store.list_threads().unwrap().len(), 2);
+        assert!(matches!(
+            store.move_note(99, None, at(27, 15)).unwrap_err(),
+            NitError::NoteNotFound(99)
+        ));
+    }
+
+    #[test]
+    fn search_russian_case_insensitive_and_substring() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_note(
+                &NewNote::new("Память — это умение возвращаться к важному.").thread("Память"),
+                at(25, 10),
+            )
+            .unwrap();
+        store
+            .add_note(
+                &NewNote::new("SQLite FTS5 отлично ищет подстроки."),
+                at(26, 10),
+            )
+            .unwrap();
+        let archived = store
+            .add_note(&NewNote::new("Архивная заметка про память"), at(27, 10))
+            .unwrap();
+        store.set_archived(archived.id, true, at(27, 11)).unwrap();
+
+        let hits = store.search("ПАМЯТЬ", &NoteFilter::active(), None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].note.id, 1);
+        assert!(hits[0].snippet.contains("[Память]"), "{}", hits[0].snippet);
+
+        // Подстрока (не только целое слово).
+        let hits = store.search("умение", &NoteFilter::active(), None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("[умение]"), "{}", hits[0].snippet);
+
+        // Короткий токен (< 3 символов) уходит в fallback-поиск.
+        let hits = store.search("ум", &NoteFilter::active(), None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("[ум]"), "{}", hits[0].snippet);
+        let hits = store.search("SQL", &NoteFilter::active(), None).unwrap();
+        // «SQL» — 3 символа, FTS; находит SQLite.
+        assert_eq!(hits.len(), 1);
+
+        // AND по токенам.
+        assert!(
+            store
+                .search("память возвращаться", &NoteFilter::active(), None)
+                .unwrap()
+                .len()
+                == 1
+        );
+        assert!(
+            store
+                .search("память sqlite", &NoteFilter::active(), None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Архивные находятся только с Scope::Archived / All.
+        assert!(
+            store
+                .search("архивная", &NoteFilter::active(), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .search("архивная", &NoteFilter::archived(), None)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Фильтры работают и в поиске.
+        assert!(
+            store
+                .search(
+                    "память",
+                    &NoteFilter {
+                        thread: Some("память".into()),
+                        ..Default::default()
+                    },
+                    None
+                )
+                .unwrap()
+                .len()
+                == 1
+        );
+        assert!(
+            store
+                .search(
+                    "память",
+                    &NoteFilter {
+                        kind: Some(Kind::Question),
+                        ..Default::default()
+                    },
+                    None
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(matches!(
+            store
+                .search("  !! ", &NoteFilter::active(), None)
+                .unwrap_err(),
+            NitError::EmptyQuery
+        ));
+        assert_eq!(
+            store
+                .search("память sqlite", &NoteFilter::active(), Some(0))
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn revisit_rotates_least_recently_visited() {
+        let mut store = Store::open_in_memory().unwrap();
+        let n1 = add(&mut store, "первая", 20);
+        let n2 = add(&mut store, "вторая", 21);
+        let n3 = add(&mut store, "третья", 22);
+
+        let first = store.revisit(2, at(27, 10)).unwrap();
+        assert_eq!(
+            first.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![n1.id, n2.id]
+        );
+        assert_eq!(first[0].visits, 1);
+        assert_eq!(first[0].last_visited_at, Some(at(27, 10)));
+
+        let second = store.revisit(2, at(27, 11)).unwrap();
+        assert_eq!(
+            second.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![n3.id, n1.id]
+        );
+
+        let third = store.revisit(2, at(27, 12)).unwrap();
+        assert_eq!(
+            third.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![n2.id, n1.id]
+        );
+
+        assert!(store.revisit(0, at(27, 13)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn threads_summary_and_tags_counts() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_note(&NewNote::new("а").thread("Память").tags(["x"]), at(25, 10))
+            .unwrap();
+        store
+            .add_note(
+                &NewNote::new("б").thread("Память").tags(["x", "y"]),
+                at(26, 10),
+            )
+            .unwrap();
+        store
+            .add_note(&NewNote::new("в").thread("Дом").tags(["y"]), at(27, 10))
+            .unwrap();
+        let n4 = store
+            .add_note(&NewNote::new("г").thread("Дом"), at(27, 11))
+            .unwrap();
+        store.set_archived(n4.id, true, at(27, 12)).unwrap();
+
+        let threads = store.list_threads().unwrap();
+        assert_eq!(threads.len(), 2);
+        let dom = threads.iter().find(|t| t.thread.name == "Дом").unwrap();
+        assert_eq!(dom.note_count, 1);
+        assert_eq!(dom.archived_count, 1);
+        assert_eq!(dom.last_note_at, Some(at(27, 12)));
+
+        let tags = store.list_tags().unwrap();
+        assert_eq!(
+            tags[0],
+            TagCount {
+                name: "x".into(),
+                count: 2
+            }
+        );
+        assert_eq!(
+            tags[1],
+            TagCount {
+                name: "y".into(),
+                count: 2
+            }
+        );
+
+        let counts = store.counts().unwrap();
+        assert_eq!(counts.active, 3);
+        assert_eq!(counts.inbox, 0);
+        assert_eq!(counts.archived, 1);
+    }
+
+    #[test]
+    fn stats_counts_everything() {
+        let mut store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        store
+            .add_note(
+                &NewNote::new("одна две три")
+                    .thread("Т")
+                    .project("Nit")
+                    .kind(Kind::Finding)
+                    .tags(["a"]),
+                now,
+            )
+            .unwrap();
+        store
+            .add_note(&NewNote::new("четыре").project("Rezka"), now)
+            .unwrap();
+        let n3 = store
+            .add_note(&NewNote::new("пять"), now - chrono::Duration::days(30))
+            .unwrap();
+        store.set_archived(n3.id, true, now).unwrap();
+        store.set_pinned(1, true, now).unwrap();
+
+        let stats = store.stats(now).unwrap();
+        assert_eq!(stats.notes_total, 3);
+        assert_eq!(stats.notes_active, 2);
+        assert_eq!(stats.notes_archived, 1);
+        assert_eq!(stats.notes_pinned, 1);
+        assert_eq!(stats.threads, 1);
+        assert_eq!(stats.tags, 1);
+        assert_eq!(stats.projects, 2);
+        assert_eq!(stats.words, 5);
+        assert_eq!(stats.notes_today, 2);
+        assert_eq!(stats.notes_week, 2);
+        assert_eq!(
+            stats.by_kind,
+            vec![
+                (Kind::Thought, 2),
+                (Kind::Decision, 0),
+                (Kind::Question, 0),
+                (Kind::Finding, 1),
+            ]
+        );
+        assert!(stats.oldest.is_some());
+        assert!(stats.newest.is_some());
+    }
+
+    #[test]
+    fn schema_version_is_set() {
+        let store = Store::open_in_memory().unwrap();
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // Повторное открытие не пытается пересоздать таблицы.
+        let _store2 = Store::from_connection(store.conn).unwrap();
+    }
+
+    #[test]
+    fn file_database_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("nit.db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .add_note(&NewNote::new("в файле"), at(27, 10))
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.list_notes(&NoteFilter::active()).unwrap().len(), 1);
+    }
+}
