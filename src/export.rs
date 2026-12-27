@@ -304,6 +304,7 @@ pub fn export_obsidian(
     let threads_dir = out_dir.join("threads");
     fs::create_dir_all(&notes_dir)?;
     fs::create_dir_all(&threads_dir)?;
+    let score_map = crate::insights::scores(store, now)?;
 
     let mut note_names: HashMap<i64, String> = HashMap::new();
     for note in &notes {
@@ -371,6 +372,15 @@ pub fn export_obsidian(
         md.push_str(&format!("created: {}\n", note.created_at.to_rfc3339()));
         md.push_str(&format!("updated: {}\n", note.updated_at.to_rfc3339()));
         md.push_str(&format!("visits: {}\n", note.visits));
+        if let Some(score) = score_map.get(&note.id) {
+            md.push_str(&format!("reliability: {:.3}\n", score.reliability));
+            md.push_str(&format!("support: {:.2}\n", score.support));
+            md.push_str(&format!("contradict: {:.2}\n", score.contradict));
+            match score.maturity {
+                Some(maturity) => md.push_str(&format!("maturity: {:.3}\n", maturity)),
+                None => md.push_str("maturity: null\n"),
+            }
+        }
         md.push_str("---\n\n");
         md.push_str(&format!("# #{} · {}\n\n", note.id, note.kind.label()));
         let mut meta: Vec<String> = vec![format_full(&note.created_at)];
@@ -675,12 +685,10 @@ pub fn export_obsidian(
         )?;
     }
 
-    // Дашборд с запросами Dataview (если плагин установлен — таблицы живые).
+    // Дашборд с запросами Dataview (генерируемый файл, обновляется при экспорте).
     let dashboard_path = out_dir.join("Дашборд.md");
-    if !dashboard_path.exists() {
-        let dashboard = "# Нить · Дашборд\n\n> Если установлен плагин Dataview, ниже — живые таблицы по заметкам; без него видны только заголовки.\n\n## Вопросы без ответа\n\n```dataview\nTABLE id, kind, thread, created\nFROM \"notes\"\nWHERE kind = \"question\"\nSORT created DESC\n```\n\n## Гипотезы и наблюдения (не факты)\n\n```dataview\nTABLE id, confidence, thread, project, created\nFROM \"notes\"\nWHERE confidence != \"fact\"\nSORT created DESC\n```\n\n## Решения\n\n```dataview\nTABLE id, confidence, thread, project, created\nFROM \"notes\"\nWHERE kind = \"decision\"\nSORT created DESC\n```\n\n## Последние заметки\n\n```dataview\nTABLE id, kind, confidence, thread, project, created\nFROM \"notes\"\nSORT created DESC\nLIMIT 20\n```\n\n## По проектам\n\n```dataview\nTABLE length(rows) AS \"Заметок\"\nFROM \"notes\"\nGROUP BY project\n```\n";
-        fs::write(&dashboard_path, dashboard)?;
-    }
+    let dashboard = "# Нить · Дашборд\n\n> Если установлен плагин Dataview, ниже — живые таблицы по заметкам; без него видны только заголовки.\n\n## Вопросы без ответа\n\n```dataview\nTABLE id, kind, thread, created\nFROM \"notes\"\nWHERE kind = \"question\"\nSORT created DESC\n```\n\n## Гипотезы и наблюдения (не факты)\n\n```dataview\nTABLE id, confidence, reliability, support, contradict, thread, project, created\nFROM \"notes\"\nWHERE confidence != \"fact\"\nSORT reliability DESC\n```\n\n## Доказательства и достоверность\n\n```dataview\nTABLE id, kind, confidence, reliability, support, contradict, maturity\nFROM \"notes\"\nWHERE kind = \"decision\" OR confidence != \"fact\"\nSORT reliability DESC\n```\n\n## Решения\n\n```dataview\nTABLE id, confidence, reliability, maturity, thread, project, created\nFROM \"notes\"\nWHERE kind = \"decision\"\nSORT maturity DESC\n```\n\n## Последние заметки\n\n```dataview\nTABLE id, kind, confidence, thread, project, created\nFROM \"notes\"\nSORT created DESC\nLIMIT 20\n```\n\n## По проектам\n\n```dataview\nTABLE length(rows) AS \"Заметок\"\nFROM \"notes\"\nGROUP BY project\n```\n";
+    fs::write(&dashboard_path, dashboard)?;
 
     let files = notes.len() + thread_summaries.len() + usize::from(has_inbox) + 3;
     Ok(ObsidianSummary {
@@ -1529,6 +1537,13 @@ mod tests {
             dashboard.contains("WHERE confidence != \"fact\""),
             "{dashboard}"
         );
+        assert!(
+            dashboard.contains("Доказательства и достоверность"),
+            "{dashboard}"
+        );
+        assert!(note1.contains("reliability:"), "{note1}");
+        assert!(note1.contains("support:"), "{note1}");
+        assert!(note1.contains("contradict:"), "{note1}");
         let graph_text = fs::read_to_string(out.join(".obsidian/graph.json")).unwrap();
         assert!(graph_text.contains("tag:#нить/решение"), "{graph_text}");
         // Пользовательские настройки Obsidian не перезаписываются.

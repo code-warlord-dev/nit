@@ -267,6 +267,108 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
     })
 }
 
+/// Оценки одной заметки для экспорта в Obsidian: (достоверность, support, contradict, maturity).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoteScores {
+    pub reliability: f64,
+    pub support: f64,
+    pub contradict: f64,
+    pub maturity: Option<f64>,
+}
+
+/// Посчитать оценки достоверности/доказательств/зрелости по всем активным заметкам.
+pub fn scores(store: &Store, now: DateTime<Utc>) -> Result<HashMap<i64, NoteScores>> {
+    let all_notes = store.list_notes(&NoteFilter {
+        scope: Scope::All,
+        ..Default::default()
+    })?;
+    let notes: Vec<Note> = all_notes.into_iter().filter(|n| !n.archived).collect();
+    let active_ids: std::collections::HashSet<i64> = notes.iter().map(|n| n.id).collect();
+    let edges: Vec<(i64, i64)> = store
+        .all_links()?
+        .into_iter()
+        .filter(|(from, to)| active_ids.contains(from) && active_ids.contains(to))
+        .collect();
+    let kind_by_id: HashMap<i64, Kind> = notes.iter().map(|n| (n.id, n.kind)).collect();
+    let conf_by_id: HashMap<i64, Confidence> = notes.iter().map(|n| (n.id, n.confidence)).collect();
+    let typed_by_note: HashMap<i64, Vec<(i64, Option<String>)>> = notes
+        .iter()
+        .map(|note| {
+            (
+                note.id,
+                crate::model::extract_typed_links(&note.body)
+                    .into_iter()
+                    .map(|link| (link.id, link.relation))
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut support_in: HashMap<i64, f64> = HashMap::new();
+    let mut contradict_in: HashMap<i64, f64> = HashMap::new();
+    let mut outgoing_count: HashMap<i64, f64> = HashMap::new();
+    for &(from, to) in &edges {
+        *outgoing_count.entry(from).or_insert(0.0) += 1.0;
+        if let Some(kind) = kind_by_id.get(&from)
+            && matches!(kind, Kind::Decision | Kind::Finding)
+        {
+            let weight = conf_by_id
+                .get(&from)
+                .copied()
+                .map(confidence_weight)
+                .unwrap_or(1.0);
+            let relation = typed_by_note
+                .get(&from)
+                .and_then(|links| links.iter().find(|(id, _)| *id == to))
+                .and_then(|(_, rel)| rel.as_deref());
+            let negative = relation.is_some_and(|rel| {
+                let lower = rel.to_lowercase();
+                lower.contains("опроверг")
+                    || lower.contains("contradict")
+                    || lower.contains("не согласен")
+            });
+            if negative {
+                *contradict_in.entry(to).or_insert(0.0) += weight;
+            } else {
+                *support_in.entry(to).or_insert(0.0) += weight;
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for note in &notes {
+        let support = support_in.get(&note.id).copied().unwrap_or(0.0);
+        let contradict = contradict_in.get(&note.id).copied().unwrap_or(0.0);
+        let evidence = support - contradict;
+        let outgoing = outgoing_count.get(&note.id).copied().unwrap_or(0.0);
+        let visits = note.visits.max(0) as f64;
+        let base = confidence_prior(note.confidence);
+        let reliability =
+            1.0 - (1.0 - base) * (-(0.6 * evidence + 0.2 * outgoing + 0.1 * visits)).exp();
+        let maturity = if note.kind == Kind::Decision {
+            let age_days = (now - note.created_at).num_days().max(0) as f64;
+            let age_factor = 1.0 - (-age_days / 14.0).exp();
+            Some(
+                (0.45 * confidence_weight(note.confidence)
+                    + 0.30 * (1.0 - (-evidence / 2.0).exp())
+                    + 0.15 * (visits / 5.0).min(1.0)
+                    + 0.10 * age_factor)
+                    .clamp(0.0, 1.0),
+            )
+        } else {
+            None
+        };
+        out.insert(
+            note.id,
+            NoteScores {
+                reliability: reliability.clamp(0.0, 1.0),
+                support,
+                contradict,
+                maturity,
+            },
+        );
+    }
+    Ok(out)
+}
+
 /// Кандидат для умного `revisit --smart`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmartRevisit {
