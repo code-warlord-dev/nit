@@ -857,6 +857,49 @@ fn links_command_and_show_relations() {
 }
 
 #[test]
+fn broken_pipe_does_not_panic() {
+    let ctx = Ctx::new();
+    // Одна большая заметка, чтобы JSON-экспорт не поместился в буфер канала.
+    let big = "а".repeat(200_000);
+    ctx.ok_stdin(&["add", "-"], &big);
+
+    let mut child = ctx
+        .command(&["export", "--format", "json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut buf = [0u8; 16];
+    {
+        use std::io::Read;
+        stdout.read_exact(&mut buf).unwrap();
+    }
+    drop(stdout); // закрываем читающий конец канала — писатель получит EPIPE/SIGPIPE
+
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("panicked"),
+        "не должно быть panic:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("Broken pipe"),
+        "не должно быть сообщения о Broken pipe:\n{stderr}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            out.status.signal(),
+            Some(13),
+            "ожидался SIGPIPE, статус: {:?}",
+            out.status
+        );
+    }
+}
+
+#[test]
 fn database_is_created_at_given_path_and_env_var_works() {
     let ctx = Ctx::new();
     let db = ctx.dir.path().join("nested").join("dir").join("app.db");

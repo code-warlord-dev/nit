@@ -238,7 +238,28 @@ fn parse_kind(s: &str) -> std::result::Result<Kind, String> {
     s.parse()
 }
 
+#[cfg(unix)]
+fn reset_sigpipe() {
+    // Rust по умолчанию игнорирует SIGPIPE, и `nit list | head` падает с panic
+    // при записи в закрытый канал. Возвращаем обычное поведение Unix CLI:
+    // процесс завершается по SIGPIPE без сообщения об ошибке.
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    // SAFETY: signal(SIGPIPE, SIG_DFL) — стандартный вызов POSIX с константным
+    // обработчиком; возвращаемое значение не используется.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn reset_sigpipe() {}
+
 fn main() -> ExitCode {
+    reset_sigpipe();
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,

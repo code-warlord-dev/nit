@@ -3,6 +3,22 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.3.1] — 2026-12-27 «Тихий обрыв»
+
+### Исправлено
+
+- Обрыв канала на выводе (`nit list | head`, `nit export ... | head`) больше не вызывает
+  panic «failed printing to stdout: Broken pipe»: в Unix-сборке `SIGPIPE` возвращается к
+  стандартному поведению (`SIG_DFL`), процесс тихо завершается по сигналу. Добавлен
+  интеграционный тест `broken_pipe_does_not_panic`.
+
+### Изменено
+
+- «Нить» установлена и настроена для всех пользователей рабочего пространства
+  (`code_warlord`, `coder1`–`coder4`): `/usr/local/bin/nit` и `~/.local/bin/nit` (0.3.1),
+  `~/.local/share/nit` → `/home/shared/nit`, `~/.config/fish/conf.d/nit.fish` с условным
+  `NIT_BACKUP_DIR=~/MEGA/nit`. Всего тестов — 70.
+
 ## [0.3.0] — 2026-12-27 «Связи»
 
 ### Добавлено
