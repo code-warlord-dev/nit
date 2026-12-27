@@ -1006,6 +1006,82 @@ fn typed_links_show_relations() {
 }
 
 #[test]
+fn context_why_about_roundtrip() {
+    let ctx = Ctx::new();
+    ctx.ok(&[
+        "add",
+        "Мысль с контекстом",
+        "--context",
+        "разговор с Юрием",
+        "--why",
+        "понять, как хранить память",
+        "--about",
+        "память и связи",
+    ]);
+    let show = ctx.ok(&["show", "1"]);
+    assert!(show.contains("Контекст: разговор с Юрием"), "{show}");
+    assert!(show.contains("Зачем: понять, как хранить память"), "{show}");
+    assert!(show.contains("О чём: память и связи"), "{show}");
+
+    let json = ctx.ok(&["export", "--format", "json"]);
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["notes"][0]["context"], "разговор с Юрием");
+    assert_eq!(value["notes"][0]["why"], "понять, как хранить память");
+    assert_eq!(value["notes"][0]["about"], "память и связи");
+
+    let md_dir = ctx.dir.path().join("md");
+    ctx.ok(&["export", "--out", md_dir.to_str().unwrap()]);
+    let md = std::fs::read_to_string(md_dir.join("00-без-нити.md")).unwrap();
+    assert!(md.contains("Контекст: разговор с Юрием"), "{md}");
+    assert!(md.contains("Зачем: понять, как хранить память"), "{md}");
+    assert!(md.contains("О чём: память и связи"), "{md}");
+    let from_md = Ctx::new();
+    from_md.ok(&["import", md_dir.to_str().unwrap()]);
+    let show = from_md.ok(&["show", "1"]);
+    assert!(show.contains("Контекст: разговор с Юрием"), "{show}");
+    assert!(show.contains("О чём: память и связи"), "{show}");
+
+    let vault = ctx.dir.path().join("vault");
+    ctx.ok(&[
+        "export",
+        "--format",
+        "obsidian",
+        "--out",
+        vault.to_str().unwrap(),
+    ]);
+    let note_file = std::fs::read_dir(vault.join("notes"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("0001-")
+        })
+        .unwrap();
+    let note_text = std::fs::read_to_string(note_file).unwrap();
+    assert!(
+        note_text.contains("context: \"разговор с Юрием\""),
+        "{note_text}"
+    );
+    assert!(
+        note_text.contains("why: \"понять, как хранить память\""),
+        "{note_text}"
+    );
+    assert!(
+        note_text.contains("about: \"память и связи\""),
+        "{note_text}"
+    );
+    let from_vault = Ctx::new();
+    from_vault.ok(&["import", vault.to_str().unwrap()]);
+    let show = from_vault.ok(&["show", "1"]);
+    assert!(show.contains("Контекст: разговор с Юрием"), "{show}");
+    assert!(show.contains("Зачем: понять, как хранить память"), "{show}");
+    assert!(show.contains("О чём: память и связи"), "{show}");
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);

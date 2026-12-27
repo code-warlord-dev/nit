@@ -190,6 +190,15 @@ struct AddArgs {
     /// Уверенность: fact, hypothesis, observation (факт, гипотеза, наблюдение)
     #[arg(long, value_parser = parse_confidence, default_value = "fact")]
     confidence: Confidence,
+    /// О чём думал / в каком контексте возникла мысль
+    #[arg(long)]
+    context: Option<String>,
+    /// Зачем / что привело к этой мысли
+    #[arg(long)]
+    why: Option<String>,
+    /// О чём вообще (тема, предмет)
+    #[arg(long)]
+    about: Option<String>,
     /// Сразу закрепить
     #[arg(long)]
     pin: bool,
@@ -392,6 +401,9 @@ fn cmd_add(store: &mut Store, args: AddArgs) -> Result<()> {
         tags: args.tags,
         pinned: args.pin,
         confidence: args.confidence,
+        context: args.context,
+        why: args.why,
+        about: args.about,
     };
     let note = store.add_note(&new, now)?;
     let mut parts: Vec<String> = Vec::new();
@@ -1077,6 +1089,9 @@ complete -c nit -n "__fish_seen_subcommand_from add" -l tag -r -d "Тег"
 complete -c nit -n "__fish_seen_subcommand_from add" -s p -l project -r -d "Проект"
 complete -c nit -n "__fish_seen_subcommand_from add" -s k -l kind -a "thought decision question finding мысль решение вопрос находка" -d "Вид"
 complete -c nit -n "__fish_seen_subcommand_from add" -l confidence -a "fact hypothesis observation факт гипотеза наблюдение" -d "Уверенность"
+complete -c nit -n "__fish_seen_subcommand_from add" -l context -r -d "О чём думал"
+complete -c nit -n "__fish_seen_subcommand_from add" -l why -r -d "Зачем / что привело"
+complete -c nit -n "__fish_seen_subcommand_from add" -l about -r -d "О чём вообще"
 complete -c nit -n "__fish_seen_subcommand_from add" -l pin -d "Закрепить"
 complete -c nit -n "__fish_seen_subcommand_from list" -s t -l thread -r -d "Нить"
 complete -c nit -n "__fish_seen_subcommand_from list" -l tag -r -d "Тег"
@@ -1322,6 +1337,15 @@ fn print_note_full(note: &Note, _now: &DateTime<Utc>) {
     }
     if note.confidence != Confidence::Fact {
         println!("Уверенность: {}", note.confidence.label());
+    }
+    if let Some(context) = &note.context {
+        println!("Контекст: {context}");
+    }
+    if let Some(why) = &note.why {
+        println!("Зачем: {why}");
+    }
+    if let Some(about) = &note.about {
+        println!("О чём: {about}");
     }
     if note.updated_at > note.created_at {
         println!("Изменена: {}", format_full(&note.updated_at));

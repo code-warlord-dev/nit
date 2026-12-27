@@ -106,7 +106,7 @@ nit --db nit-from-md.db import nit-export        # или отдельный .md
 
 | Команда | Что делает |
 |---|---|
-| `nit add [TEXT]... [-t NAME] [--tag TAG]... [-p P] [-k KIND] [--confidence C] [--pin]` | Добавить заметку (текст из аргументов или stdin). Уверенность: `fact`/`факт` (по умолчанию), `hypothesis`/`гипотеза`, `observation`/`наблюдение`. |
+| `nit add [TEXT]... [-t NAME] [--tag TAG]... [-p P] [-k KIND] [--confidence C] [--context TEXT] [--why TEXT] [--about TEXT] [--pin]` | Добавить заметку (текст из аргументов или stdin). Уверенность: `fact`/`факт` (по умолчанию), `hypothesis`/`гипотеза`, `observation`/`наблюдение`. `--context` — о чём думал, `--why` — зачем/что привело, `--about` — о чём вообще. |
 | `nit list [-t NAME] [--tag TAG] [-p P] [-k KIND] [--confidence C] [--pinned] [--archived] [-l N]` | Список заметок (по умолчанию 20, `0` — все). |
 | `nit show <ID>` | Показать заметку целиком (отмечает визит); если есть связи — строки «Ссылается на» и «Ссылаются». |
 | `nit links <ID>` | Связи заметки: исходящие `[[#ID]]` (включая висячие «пока нет») и входящие обратные ссылки. |

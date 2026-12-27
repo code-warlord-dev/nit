@@ -333,6 +333,16 @@ pub fn export_obsidian(
             Some(project) => md.push_str(&format!("project: {}\n", yaml_escape(project))),
             None => md.push_str("project: null\n"),
         }
+        for (key, value) in [
+            ("context", note.context.as_deref()),
+            ("why", note.why.as_deref()),
+            ("about", note.about.as_deref()),
+        ] {
+            match value {
+                Some(val) => md.push_str(&format!("{key}: {}\n", yaml_escape(val))),
+                None => md.push_str(&format!("{key}: null\n")),
+            }
+        }
         // Служебные теги для графа Obsidian: вид, уверенность, архив + личные теги.
         let mut all_tags: Vec<String> = vec![format!("нить/{}", note.kind.label())];
         if note.confidence != Confidence::Fact {
@@ -789,6 +799,9 @@ fn parse_obsidian_note(text: &str, now: DateTime<Utc>) -> Option<Note> {
     let mut confidence = Confidence::Fact;
     let mut thread: Option<String> = None;
     let mut project: Option<String> = None;
+    let mut context: Option<String> = None;
+    let mut why: Option<String> = None;
+    let mut about: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
     let mut in_tags = false;
     let mut pinned = false;
@@ -838,6 +851,30 @@ fn parse_obsidian_note(text: &str, now: DateTime<Utc>) -> Option<Note> {
             "project" => {
                 let v = unquote_yaml(value);
                 project = if v == "null" || v.is_empty() {
+                    None
+                } else {
+                    Some(v)
+                };
+            }
+            "context" => {
+                let v = unquote_yaml(value);
+                context = if v == "null" || v.is_empty() {
+                    None
+                } else {
+                    Some(v)
+                };
+            }
+            "why" => {
+                let v = unquote_yaml(value);
+                why = if v == "null" || v.is_empty() {
+                    None
+                } else {
+                    Some(v)
+                };
+            }
+            "about" => {
+                let v = unquote_yaml(value);
+                about = if v == "null" || v.is_empty() {
                     None
                 } else {
                     Some(v)
@@ -924,6 +961,9 @@ fn parse_obsidian_note(text: &str, now: DateTime<Utc>) -> Option<Note> {
         visits,
         last_visited_at: None,
         confidence,
+        context,
+        why,
+        about,
     })
 }
 
@@ -1061,6 +1101,9 @@ fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
     let mut project: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
     let mut confidence = Confidence::Fact;
+    let mut context: Option<String> = None;
+    let mut why: Option<String> = None;
+    let mut about: Option<String> = None;
     let mut pinned = false;
     if idx < lines.len() && looks_like_meta_line(lines[idx].trim()) {
         for part in lines[idx].trim().split(" · ") {
@@ -1075,6 +1118,12 @@ fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
                     .collect();
             } else if let Some(value) = part.strip_prefix("Уверенность: ") {
                 confidence = value.trim().parse().unwrap_or(Confidence::Fact);
+            } else if let Some(value) = part.strip_prefix("Контекст: ") {
+                context = Some(value.trim().to_string());
+            } else if let Some(value) = part.strip_prefix("Зачем: ") {
+                why = Some(value.trim().to_string());
+            } else if let Some(value) = part.strip_prefix("О чём: ") {
+                about = Some(value.trim().to_string());
             } else if part == "★ закреплено" {
                 pinned = true;
             }
@@ -1108,6 +1157,9 @@ fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
         visits: 0,
         last_visited_at: None,
         confidence,
+        context,
+        why,
+        about,
     })
 }
 
@@ -1115,6 +1167,9 @@ fn looks_like_meta_line(line: &str) -> bool {
     line.starts_with("Проект: ")
         || line.starts_with("Теги: ")
         || line.starts_with("Уверенность: ")
+        || line.starts_with("Контекст: ")
+        || line.starts_with("Зачем: ")
+        || line.starts_with("О чём: ")
         || line == "★ закреплено"
 }
 
@@ -1175,6 +1230,15 @@ fn render_note(note: &Note) -> String {
     }
     if note.confidence != Confidence::Fact {
         meta.push(format!("Уверенность: {}", note.confidence.label()));
+    }
+    if let Some(context) = &note.context {
+        meta.push(format!("Контекст: {context}"));
+    }
+    if let Some(why) = &note.why {
+        meta.push(format!("Зачем: {why}"));
+    }
+    if let Some(about) = &note.about {
+        meta.push(format!("О чём: {about}"));
     }
     if note.pinned {
         meta.push("★ закреплено".to_string());

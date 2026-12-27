@@ -598,6 +598,9 @@ impl App {
                     tags: Vec::new(),
                     pinned: false,
                     confidence: Confidence::Fact,
+                    context: None,
+                    why: None,
+                    about: None,
                 };
                 match self.store.add_note(&new, Utc::now()) {
                     Ok(note) => {
@@ -1226,6 +1229,24 @@ fn render_reading(frame: &mut Frame, area: Rect, app: &App, note: &Note, scroll:
     if note.confidence != Confidence::Fact {
         lines.push(Line::styled(
             format!("Уверенность: {}", note.confidence.label()),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+    if let Some(context) = &note.context {
+        lines.push(Line::styled(
+            format!("Контекст: {context}"),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+    if let Some(why) = &note.why {
+        lines.push(Line::styled(
+            format!("Зачем: {why}"),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+    if let Some(about) = &note.about {
+        lines.push(Line::styled(
+            format!("О чём: {about}"),
             Style::default().add_modifier(Modifier::DIM),
         ));
     }

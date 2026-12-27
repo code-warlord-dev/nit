@@ -136,6 +136,15 @@ pub struct Note {
     pub last_visited_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub confidence: Confidence,
+    /// О чём думал / в каком контексте возникла мысль.
+    #[serde(default)]
+    pub context: Option<String>,
+    /// Зачем / что привело к этой мысли.
+    #[serde(default)]
+    pub why: Option<String>,
+    /// О чём вообще (тема, предмет).
+    #[serde(default)]
+    pub about: Option<String>,
 }
 
 /// Нить — тематическая линия заметок.
@@ -168,6 +177,9 @@ pub struct NewNote {
     pub tags: Vec<String>,
     pub pinned: bool,
     pub confidence: Confidence,
+    pub context: Option<String>,
+    pub why: Option<String>,
+    pub about: Option<String>,
 }
 
 impl NewNote {
@@ -180,11 +192,29 @@ impl NewNote {
             tags: Vec::new(),
             pinned: false,
             confidence: Confidence::Fact,
+            context: None,
+            why: None,
+            about: None,
         }
     }
 
     pub fn confidence(mut self, confidence: Confidence) -> Self {
         self.confidence = confidence;
+        self
+    }
+
+    pub fn context(mut self, value: impl Into<String>) -> Self {
+        self.context = Some(value.into());
+        self
+    }
+
+    pub fn why(mut self, value: impl Into<String>) -> Self {
+        self.why = Some(value.into());
+        self
+    }
+
+    pub fn about(mut self, value: impl Into<String>) -> Self {
+        self.about = Some(value.into());
         self
     }
 

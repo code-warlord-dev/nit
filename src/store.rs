@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE threads (
@@ -90,10 +90,12 @@ CREATE INDEX idx_note_links_to ON note_links(to_note_id);
 "#;
 
 const NOTE_COLUMNS: &str = "n.id, n.body, n.kind, n.thread_id, th.name, n.project, n.pinned, \
-     n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at, n.confidence";
+     n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at, n.confidence, \
+     n.context, n.why, n.about";
 
 const NOTE_SELECT: &str = "SELECT n.id, n.body, n.kind, n.thread_id, th.name, n.project, n.pinned, \
-     n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at, n.confidence \
+     n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at, n.confidence, \
+     n.context, n.why, n.about \
      FROM notes n LEFT JOIN threads th ON th.id = n.thread_id";
 
 /// Хранилище заметок.
@@ -198,6 +200,15 @@ impl Store {
             version = 3;
             tx.pragma_update(None, "user_version", version)?;
         }
+        if version < 4 {
+            tx.execute_batch(
+                "ALTER TABLE notes ADD COLUMN context TEXT; \
+                 ALTER TABLE notes ADD COLUMN why TEXT; \
+                 ALTER TABLE notes ADD COLUMN about TEXT;",
+            )?;
+            version = 4;
+            tx.pragma_update(None, "user_version", version)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -222,9 +233,14 @@ impl Store {
             Some(name) => Some(ensure_thread_conn(&tx, name, now)?),
             None => None,
         };
+        let clean_opt =
+            |value: &Option<String>| value.as_deref().map(clean_name).filter(|s| !s.is_empty());
+        let context = clean_opt(&new.context);
+        let why = clean_opt(&new.why);
+        let about = clean_opt(&new.about);
         tx.execute(
-            "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, created_at, updated_at, confidence) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+            "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, created_at, updated_at, confidence, context, why, about) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11)",
             params![
                 thread_id,
                 body,
@@ -234,6 +250,9 @@ impl Store {
                 new.pinned as i64,
                 ts(now),
                 new.confidence.as_str(),
+                context,
+                why,
+                about,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -436,8 +455,8 @@ impl Store {
             let last_visited = note.last_visited_at.map(ts);
             tx.execute(
                 "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, archived, \
-                 created_at, updated_at, visits, last_visited_at, confidence) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 created_at, updated_at, visits, last_visited_at, confidence, context, why, about) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     thread_id,
                     body,
@@ -451,6 +470,9 @@ impl Store {
                     note.visits,
                     last_visited,
                     note.confidence.as_str(),
+                    note.context,
+                    note.why,
+                    note.about,
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -466,6 +488,27 @@ impl Store {
             self.backup_after_write();
         }
         Ok(summary)
+    }
+
+    /// Получить заметку и обновить поля контекста/зачем/о чём (None — очистить).
+    pub fn set_context_fields(
+        &mut self,
+        id: i64,
+        context: Option<&str>,
+        why: Option<&str>,
+        about: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Note> {
+        let clean = |value: Option<&str>| value.map(clean_name).filter(|s| !s.is_empty());
+        let changed = self.conn.execute(
+            "UPDATE notes SET context = ?1, why = ?2, about = ?3, updated_at = ?4 WHERE id = ?5",
+            params![clean(context), clean(why), clean(about), ts(now), id],
+        )?;
+        if changed == 0 {
+            return Err(NitError::NoteNotFound(id));
+        }
+        self.backup_after_write();
+        self.get_note(id)
     }
 
     /// Импорт/синхронизация заметок из Obsidian-vault: существующие ID обновляются
@@ -506,7 +549,8 @@ impl Store {
                 tx.execute(
                     "UPDATE notes SET thread_id = ?1, body = ?2, kind = ?3, project = ?4, \
                      project_key = ?5, pinned = ?6, archived = ?7, created_at = ?8, \
-                     updated_at = ?9, confidence = ?10 WHERE id = ?11",
+                     updated_at = ?9, confidence = ?10, context = ?11, why = ?12, about = ?13 \
+                     WHERE id = ?14",
                     params![
                         thread_id,
                         body,
@@ -518,6 +562,9 @@ impl Store {
                         ts(note.created_at),
                         ts(note.updated_at),
                         note.confidence.as_str(),
+                        note.context,
+                        note.why,
+                        note.about,
                         note.id,
                     ],
                 )?;
@@ -527,8 +574,9 @@ impl Store {
                 if note.id > 0 {
                     tx.execute(
                         "INSERT INTO notes (id, thread_id, body, kind, project, project_key, pinned, \
-                         archived, created_at, updated_at, visits, last_visited_at, confidence) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                         archived, created_at, updated_at, visits, last_visited_at, confidence, \
+                         context, why, about) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                         params![
                             note.id,
                             thread_id,
@@ -543,6 +591,9 @@ impl Store {
                             note.visits,
                             note.last_visited_at.map(ts),
                             note.confidence.as_str(),
+                            note.context,
+                            note.why,
+                            note.about,
                         ],
                     )?;
                     summary.notes_added += 1;
@@ -550,8 +601,9 @@ impl Store {
                 } else {
                     tx.execute(
                         "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, \
-                         archived, created_at, updated_at, visits, last_visited_at, confidence) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                         archived, created_at, updated_at, visits, last_visited_at, confidence, \
+                         context, why, about) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                         params![
                             thread_id,
                             body,
@@ -565,6 +617,9 @@ impl Store {
                             note.visits,
                             note.last_visited_at.map(ts),
                             note.confidence.as_str(),
+                            note.context,
+                            note.why,
+                            note.about,
                         ],
                     )?;
                     summary.notes_added += 1;
@@ -955,7 +1010,7 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
             let note = note_from_row(row)?;
-            let snip: String = row.get(13)?;
+            let snip: String = row.get(16)?;
             Ok((note, snip))
         })?;
         let mut hits = Vec::new();
@@ -1268,6 +1323,9 @@ fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
         confidence: confidence_str
             .parse::<Confidence>()
             .unwrap_or(Confidence::Fact),
+        context: row.get(13)?,
+        why: row.get(14)?,
+        about: row.get(15)?,
     })
 }
 
@@ -2231,8 +2289,10 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
-        assert_eq!(store.get_note(1).unwrap().confidence, Confidence::Fact);
+        assert_eq!(version, 4);
+        let old = store.get_note(1).unwrap();
+        assert_eq!(old.confidence, Confidence::Fact);
+        assert!(old.context.is_none() && old.why.is_none() && old.about.is_none());
         let outgoing = store.outgoing_links(2).unwrap();
         assert_eq!(
             outgoing.iter().map(|link| link.id).collect::<Vec<_>>(),

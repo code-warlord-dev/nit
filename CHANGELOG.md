@@ -3,6 +3,20 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.15.0] — 2026-12-27 «Контекст»
+
+### Добавлено
+
+- Поля заметки `context` («о чём думал / в каком контексте»), `why` («зачем / что
+  привело к мысли») и `about` («о чём вообще»). Схема БД v4: миграция v3 → v4 добавляет
+  `context`, `why`, `about` (`ALTER TABLE notes ADD COLUMN ... TEXT`), старые заметки
+  открываются с пустыми полями; старые JSON без полей читаются через `serde(default)`.
+- CLI: `nit add --context … --why … --about …`; в `nit show` и TUI-чтении выводятся
+  строки «Контекст: …», «Зачем: …», «О чём: …». `Store::set_context_fields` для обновления.
+- JSON-экспорт/импорт, Markdown-экспорт/импорт (метаданные `Контекст`/`Зачем`/`О чём`) и
+  Obsidian-vault (frontmatter `context`/`why`/`about` в обе стороны) сохраняют поля.
+- Тесты: `context_why_about_roundtrip`, миграция до v4; всего 93 теста.
+
 ## [0.14.0] — 2026-12-27 «Дашборд и плагины Obsidian»
 
 ### Добавлено
