@@ -23,6 +23,7 @@ impl Ctx {
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_nit"));
         cmd.env_remove("NIT_DB")
+            .env_remove("NIT_BACKUP_DIR")
             .env_remove("VISUAL")
             .env_remove("EDITOR")
             .env_remove("XDG_DATA_HOME")
@@ -644,7 +645,8 @@ fn errors_and_clap_exit_codes() {
 fn version_help_and_empty_database_behaviour() {
     let ctx = Ctx::new();
     let version = ctx.ok(&["--version"]);
-    assert!(version.contains("nit 0.2.0"), "{version}");
+    let expected = format!("nit {}", env!("CARGO_PKG_VERSION"));
+    assert!(version.contains(&expected), "{version}");
     let help = ctx.ok(&["--help"]);
     assert!(help.contains("Нить"), "{help}");
     assert!(help.contains("add") && help.contains("tui"), "{help}");
@@ -697,6 +699,126 @@ fn concurrent_adds_do_not_lose_notes() {
     let found = ctx.ok(&["search", "параллельная", "--limit", "0"]);
     let hits = found.lines().filter(|line| line.starts_with('#')).count();
     assert_eq!(hits, workers * rounds);
+}
+
+#[test]
+fn backup_is_created_on_add_and_readable_as_database() {
+    let ctx = Ctx::new();
+    let backup_dir = ctx.dir.path().join("backups");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+
+    let out = ctx
+        .command(&["add", "Заметка для резервной копии"])
+        .env("NIT_BACKUP_DIR", &backup_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("✓ Заметка #1 записана"));
+
+    let files: Vec<PathBuf> = std::fs::read_dir(&backup_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "ожидался один дневной снимок: {files:?}");
+    let snapshot = &files[0];
+    let name = snapshot.file_name().unwrap().to_string_lossy();
+    assert!(name.starts_with("nit-") && name.ends_with(".db"), "{name}");
+    assert_eq!(name.len(), "nit-2026-12-27.db".len(), "{name}");
+
+    // Снимок — полноценная база со свежей заметкой.
+    let listed = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .env_remove("NIT_DB")
+        .env_remove("NIT_BACKUP_DIR")
+        .arg("--db")
+        .arg(snapshot)
+        .args(["list", "--limit", "0"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(text.contains("Заметка для резервной копии"), "{text}");
+
+    // Второе добавление в тот же день перезаписывает тот же снимок, а не плодит файлы.
+    let second = ctx
+        .command(&[
+            "--backup-dir",
+            backup_dir.to_str().unwrap(),
+            "add",
+            "Вторая заметка",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 1);
+
+    let listed = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .env_remove("NIT_DB")
+        .env_remove("NIT_BACKUP_DIR")
+        .arg("--db")
+        .arg(snapshot)
+        .args(["list", "--limit", "0"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(text.contains("Заметка для резервной копии"), "{text}");
+    assert!(text.contains("Вторая заметка"), "{text}");
+}
+
+#[test]
+fn unavailable_backup_dir_warns_but_does_not_break_add() {
+    let ctx = Ctx::new();
+    let missing_parent = ctx.dir.path().join("MEGA");
+    let backup_dir = missing_parent.join("nit");
+
+    let out = ctx
+        .command(&["add", "Заметка без бэкапа"])
+        .env("NIT_BACKUP_DIR", &backup_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("✓ Заметка #1 записана"), "{stdout}");
+    assert!(
+        stderr.contains("предупреждение: резервная копия не сделана"),
+        "{stderr}"
+    );
+    assert!(
+        !missing_parent.exists(),
+        "родительский каталог не должен создаваться"
+    );
+
+    // Сама заметка при этом на месте.
+    let listed = ctx.ok(&["list", "--limit", "0"]);
+    assert!(listed.contains("Заметка без бэкапа"), "{listed}");
+}
+
+#[test]
+fn reads_do_not_create_backups() {
+    let ctx = Ctx::new();
+    let backup_dir = ctx.dir.path().join("backups");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    ctx.ok(&["add", "Заметка"]);
+
+    let out = ctx
+        .command(&["list"])
+        .env("NIT_BACKUP_DIR", &backup_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 0);
 }
 
 #[test]

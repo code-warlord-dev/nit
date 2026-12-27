@@ -23,6 +23,10 @@ struct Cli {
     #[arg(long, global = true, env = "NIT_DB", value_name = "PATH")]
     db: Option<PathBuf>,
 
+    /// Каталог резервных копий (снимок nit-ГГГГ-ММ-ДД.db после каждого изменения базы)
+    #[arg(long, global = true, env = "NIT_BACKUP_DIR", value_name = "DIR")]
+    backup_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -242,7 +246,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     let db_path = cli.db.unwrap_or_else(nit::default_db_path);
-    let mut store = Store::open(&db_path)?;
+    let mut store = Store::open_with_backup(&db_path, cli.backup_dir.as_deref())?;
     match cli.cmd {
         Cmd::Add(args) => cmd_add(&mut store, args),
         Cmd::List(args) => cmd_list(&store, args),

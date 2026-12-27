@@ -1,5 +1,6 @@
 //! Нить — личная память, которая переживает сессию.
 
+pub mod backup;
 pub mod editor;
 pub mod error;
 pub mod export;

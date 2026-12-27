@@ -16,6 +16,7 @@ src/
   error.rs    ← NitError, Result
   model.rs    ← Kind, Note, Thread, NewNote, NoteFilter, normalize_key, query_tokens
   store.rs    ← Store: SQLite-схема, миграции, CRUD, поиск, визиты, статистика
+  backup.rs   ← дневные снимки базы через VACUUM INTO (--backup-dir / NIT_BACKUP_DIR)
   format.rs   ← форматирование для человека (даты, плюрализация, обрезка)
   export.rs   ← Markdown-экспорт по нитям и JSON-бэкап
   editor.rs   ← запуск $VISUAL/$EDITOR
@@ -23,7 +24,7 @@ src/
   main.rs     ← CLI на clap (единственный бинарник)
 tests/
   cli.rs      ← интеграционные тесты бинарника через CARGO_BIN_EXE_nit
-docs/adr/     ← архитектурные решения (0001 SQLite/FTS5, 0002 ratatui, 0003 конкурентность)
+docs/adr/     ← архитектурные решения (0001 SQLite/FTS5, 0002 ratatui, 0003 конкурентность, 0004 бэкапы)
 ```
 
 ## Правила

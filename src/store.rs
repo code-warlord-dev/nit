@@ -1,5 +1,6 @@
 //! Хранилище «Нити»: SQLite + FTS5.
 
+use crate::backup;
 use crate::error::{NitError, Result};
 use crate::format::words_count;
 use crate::model::{
@@ -9,7 +10,7 @@ use crate::model::{
 use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 1;
@@ -88,6 +89,7 @@ const NOTE_SELECT: &str = "SELECT n.id, n.body, n.kind, n.thread_id, th.name, n.
 /// Хранилище заметок.
 pub struct Store {
     conn: Connection,
+    backup_dir: Option<PathBuf>,
 }
 
 impl Store {
@@ -100,6 +102,14 @@ impl Store {
         }
         let conn = Connection::open(path)?;
         Self::from_connection(conn)
+    }
+
+    /// Открыть базу и включить автоматические резервные копии в `backup_dir`:
+    /// после каждого успешного изменения базы делается дневной снимок.
+    pub fn open_with_backup(path: &Path, backup_dir: Option<&Path>) -> Result<Self> {
+        let mut store = Self::open(path)?;
+        store.backup_dir = backup_dir.map(Path::to_path_buf);
+        Ok(store)
     }
 
     /// Открыть базу в памяти (для тестов и экспериментов).
@@ -118,7 +128,26 @@ impl Store {
         // после чтения (важно для параллельных процессов `nit add`).
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
         Self::migrate(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            backup_dir: None,
+        })
+    }
+
+    /// Сделать дневной снимок после успешной записи. Ошибка резервной копии
+    /// не должна отменять изменение: предупреждаем в stderr и продолжаем.
+    fn backup_after_write(&self) {
+        let Some(dir) = self.backup_dir.as_deref() else {
+            return;
+        };
+        match backup::daily_snapshot(&self.conn, dir, Local::now()) {
+            Ok(Some(_)) => {}
+            Ok(None) => eprintln!(
+                "предупреждение: резервная копия не сделана — каталог {} недоступен",
+                dir.display()
+            ),
+            Err(err) => eprintln!("предупреждение: резервная копия не сделана: {err}"),
+        }
     }
 
     fn migrate(conn: &mut Connection) -> Result<()> {
@@ -186,6 +215,7 @@ impl Store {
             attach_tag(&tx, id, tag)?;
         }
         tx.commit()?;
+        self.backup_after_write();
         self.get_note(id)
     }
 
@@ -254,6 +284,7 @@ impl Store {
             return Err(NitError::NoteNotFound(id));
         }
         self.bump_thread_of_note(id, now)?;
+        self.backup_after_write();
         self.get_note(id)
     }
 
@@ -278,6 +309,7 @@ impl Store {
         if changed == 0 {
             return Err(NitError::NoteNotFound(id));
         }
+        self.backup_after_write();
         Ok(())
     }
 
@@ -298,6 +330,7 @@ impl Store {
             touch_thread(&tx, tid, Utc::now())?;
         }
         tx.commit()?;
+        self.backup_after_write();
         Ok(())
     }
 
@@ -324,6 +357,7 @@ impl Store {
             touch_thread(&tx, tid, now)?;
         }
         tx.commit()?;
+        self.backup_after_write();
         self.get_note(id)
     }
 
@@ -354,6 +388,7 @@ impl Store {
             params![ts(now), id],
         )?;
         tx.commit()?;
+        self.backup_after_write();
         self.get_note(id)
     }
 
@@ -370,6 +405,7 @@ impl Store {
             params![ts(now), id],
         )?;
         tx.commit()?;
+        self.backup_after_write();
         self.get_note(id)
     }
 
@@ -393,6 +429,7 @@ impl Store {
             params![ts(now), id],
         )?;
         tx.commit()?;
+        self.backup_after_write();
         self.get_note(id)
     }
 
@@ -451,6 +488,7 @@ impl Store {
             params![clean, key, summary, ts(now)],
         )?;
         let id = self.conn.last_insert_rowid();
+        self.backup_after_write();
         self.thread_by_id(id)
     }
 
