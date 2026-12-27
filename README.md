@@ -82,9 +82,10 @@ nit stats
 # Терминальный интерфейс
 nit tui
 
-# Экспорт
+# Экспорт и восстановление
 nit export --out nit-export
 nit export --format json --out nit-backup.json
+nit --db nit-restored.db import nit-backup.json
 ```
 
 ## Команды
