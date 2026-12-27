@@ -3,6 +3,20 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.16.0] — 2026-12-27 «Умное перечитывание»
+
+### Добавлено
+
+- `nit revisit --smart`: умный порядок по формуле
+  `score = (stale_days + 0.01) · (1 + 0.5·centrality_norm) · (1 + 0.5·unfinished)`,
+  где `stale_days` — дни с последнего визита (или создания), `centrality_norm` —
+  нормированный PageRank активного графа, `unfinished` — вопрос без ответа
+  (нет входящих ссылок из `decision`/`finding`). В выводе — причина возврата и разбивка
+  оценки (давность, центральность, вопрос без ответа). Обычный `nit revisit` не меняется.
+- `insights::smart_revisit` / `SmartRevisit`; `--smart` добавлен в fish-дополнение;
+  тесты `smart_revisit_boosts_unanswered_questions`, `revisit_smart_prefers_unfinished_questions`;
+  всего 95 тестов.
+
 ## [0.15.0] — 2026-12-27 «Контекст»
 
 ### Добавлено

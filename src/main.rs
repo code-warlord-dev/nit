@@ -124,6 +124,9 @@ enum Cmd {
         /// Сколько заметок показать
         #[arg(short, long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..=100))]
         limit: u16,
+        /// Умный порядок: давность × PageRank × незавершённость (вопросы без ответа)
+        #[arg(long)]
+        smart: bool,
     },
     /// Статистика
     Stats,
@@ -369,7 +372,7 @@ fn run(cli: Cli) -> Result<()> {
             ThreadCmd::Show { key, limit } => cmd_thread_show(&store, &key, limit),
         },
         Cmd::Tags => cmd_tags(&store),
-        Cmd::Revisit { limit } => cmd_revisit(&mut store, limit as usize),
+        Cmd::Revisit { limit, smart } => cmd_revisit(&mut store, limit as usize, smart),
         Cmd::Stats => cmd_stats(&store),
         Cmd::Insights { limit } => cmd_insights(&store, limit as usize),
         Cmd::Export(args) => cmd_export(&store, args),
@@ -873,8 +876,54 @@ fn cmd_tags(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn cmd_revisit(store: &mut Store, limit: usize) -> Result<()> {
+fn cmd_revisit(store: &mut Store, limit: usize, smart: bool) -> Result<()> {
     let now = Utc::now();
+    if smart {
+        let candidates = insights::smart_revisit(store, now)?;
+        if candidates.is_empty() {
+            println!("Активных заметок нет — запишите первую: nit add \"…\"");
+            return Ok(());
+        }
+        let count_text = plural_ru(
+            candidates.len().min(limit) as i64,
+            "заметка",
+            "заметки",
+            "заметок",
+        );
+        let mut chars = count_text.chars();
+        let heading = match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => count_text,
+        };
+        println!("{heading} — умный порядок (давность × PageRank × незавершённость):\n");
+        for item in candidates.into_iter().take(limit) {
+            let reason = if item.unfinished {
+                nit::model::RevisitReason::UnansweredQuestion
+            } else if item.note.visits == 0 {
+                nit::model::RevisitReason::NeverVisited
+            } else {
+                nit::model::RevisitReason::NotVisitedLong
+            };
+            let shown = store.show_note(item.note.id, now)?;
+            println!("{}", "─".repeat(56));
+            print_note_full(&shown, &now);
+            println!(
+                "Причина возврата: {}\nОценка: {:.2} (давность {:.1} дн · центральность {:.2}{})",
+                reason.label(),
+                item.score,
+                item.stale_days,
+                item.centrality,
+                if item.unfinished {
+                    " · вопрос без ответа"
+                } else {
+                    ""
+                }
+            );
+            println!();
+        }
+        println!("Эти заметки отмечены просмотренными.");
+        return Ok(());
+    }
     let items = store.revisit_items(limit, now)?;
     if items.is_empty() {
         println!("Активных заметок нет — запишите первую: nit add \"…\"");
@@ -1077,6 +1126,7 @@ complete -c nit -n "__fish_use_subcommand" -a threads -d "Список ните�
 complete -c nit -n "__fish_use_subcommand" -a thread -d "Работа с нитью"
 complete -c nit -n "__fish_use_subcommand" -a tags -d "Список тегов"
 complete -c nit -n "__fish_use_subcommand" -a revisit -d "Перечитать забытое"
+complete -c nit -n "__fish_seen_subcommand_from revisit" -l smart -d "Умный порядок"
 complete -c nit -n "__fish_use_subcommand" -a stats -d "Статистика"
 complete -c nit -n "__fish_use_subcommand" -a insights -d "Аналитика и PageRank"
 complete -c nit -n "__fish_use_subcommand" -a export -d "Экспорт"

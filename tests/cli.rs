@@ -1082,6 +1082,24 @@ fn context_why_about_roundtrip() {
 }
 
 #[test]
+fn revisit_smart_prefers_unfinished_questions() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Обычная старая мысль"]);
+    ctx.ok(&["add", "Открытый вопрос?", "--kind", "вопрос"]);
+    let out = ctx.ok(&["revisit", "--smart", "--limit", "2"]);
+    assert!(out.contains("умный порядок"), "{out}");
+    assert!(out.contains("#2"), "{out}");
+    assert!(out.contains("Оценка:"), "{out}");
+    assert!(out.contains("вопрос без ответа"), "{out}");
+    // Вопрос без ответа должен идти первым.
+    let q_pos = out.find("#2").unwrap();
+    let n_pos = out.find("#1").unwrap();
+    assert!(q_pos < n_pos, "{out}");
+    let (code, _) = ctx.fail(&["revisit", "--smart", "--limit", "0"]);
+    assert_eq!(code, Some(2));
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);

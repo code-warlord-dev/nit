@@ -256,6 +256,75 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
     })
 }
 
+/// Кандидат для умного `revisit --smart`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmartRevisit {
+    pub note: Note,
+    pub score: f64,
+    pub stale_days: f64,
+    pub centrality: f64,
+    pub unfinished: bool,
+}
+
+/// Умный порядок «Перечитать»:
+/// `score = stale_days · (1 + 0.5·centrality_norm) · (1 + 0.5·unfinished)`.
+pub fn smart_revisit(store: &Store, now: DateTime<Utc>) -> Result<Vec<SmartRevisit>> {
+    let all_notes = store.list_notes(&NoteFilter {
+        scope: Scope::All,
+        ..Default::default()
+    })?;
+    let notes: Vec<Note> = all_notes.into_iter().filter(|n| !n.archived).collect();
+    let active_ids: std::collections::HashSet<i64> = notes.iter().map(|n| n.id).collect();
+    let edges: Vec<(i64, i64)> = store
+        .all_links()?
+        .into_iter()
+        .filter(|(from, to)| active_ids.contains(from) && active_ids.contains(to))
+        .collect();
+    let ranks = pagerank(&notes, &edges);
+    let max_rank = ranks.values().copied().fold(0.0_f64, f64::max);
+    let kind_by_id: HashMap<i64, Kind> = notes.iter().map(|n| (n.id, n.kind)).collect();
+    let mut evidence_in: HashMap<i64, f64> = HashMap::new();
+    for &(from, to) in &edges {
+        if let Some(kind) = kind_by_id.get(&from)
+            && matches!(kind, Kind::Decision | Kind::Finding)
+        {
+            *evidence_in.entry(to).or_insert(0.0) += 1.0;
+        }
+    }
+    let mut out: Vec<SmartRevisit> = notes
+        .iter()
+        .map(|note| {
+            let last = note.last_visited_at.unwrap_or(note.created_at);
+            let stale_days = ((now - last).num_minutes() as f64 / 1440.0).max(0.0);
+            let centrality = ranks.get(&note.id).copied().unwrap_or(0.0);
+            let centrality_norm = if max_rank > 0.0 {
+                centrality / max_rank
+            } else {
+                0.0
+            };
+            let unfinished = note.kind == Kind::Question
+                && evidence_in.get(&note.id).copied().unwrap_or(0.0) <= 0.0;
+            let score = (stale_days + 0.01)
+                * (1.0 + 0.5 * centrality_norm)
+                * (1.0 + if unfinished { 0.5 } else { 0.0 });
+            SmartRevisit {
+                note: note.clone(),
+                score,
+                stale_days,
+                centrality: centrality_norm,
+                unfinished,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.note.id.cmp(&b.note.id))
+    });
+    Ok(out)
+}
+
 /// Похожая заметка с разбивкой оценки.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RelatedNote {
@@ -474,6 +543,26 @@ mod tests {
         assert!(reliability(&s1) > 0.35);
         assert!(reliability(&s2) < reliability(&s1));
         assert!(reliability(&s2) >= 0.0);
+    }
+
+    #[test]
+    fn smart_revisit_boosts_unanswered_questions() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_note(
+                &NewNote::new("Открытый вопрос?").kind(Kind::Question),
+                at(20, 10),
+            )
+            .unwrap();
+        store
+            .add_note(&NewNote::new("Обычная мысль"), at(20, 10))
+            .unwrap();
+        let order = smart_revisit(&store, at(27, 10)).unwrap();
+        assert_eq!(order.len(), 2);
+        assert_eq!(order[0].note.id, 1);
+        assert!(order[0].unfinished);
+        assert!(order[0].score > order[1].score);
+        assert!(!order[1].unfinished);
     }
 
     #[test]
