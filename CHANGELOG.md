@@ -3,6 +3,22 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.9.0] — 2026-12-27 «Синхронизация с Obsidian»
+
+### Добавлено
+
+- `nit import <VAULT>` для каталога Obsidian-vault (есть `.obsidian/`): разбирает
+  `notes/*.md` (YAML frontmatter + тело), обновляет существующие заметки по `id`
+  (текст, вид, уверенность, нить, проект, теги, закрепление, архив) и добавляет новые
+  с сохранением `id`; wikilinks `[[NNNN-slug|#ID]]` и `#ID (пока нет)` возвращаются
+  в `[[#ID]]`, служебные теги `нить/…`, `проект/…`, `поток/…` отфильтровываются.
+  `Store::import_obsidian_notes`; `ImportSummary::notes_updated`.
+- В Obsidian-экспорт добавлены автотеги `проект/<slug>` и `поток/<slug>` (для цветовых
+  групп), а также шаблон `Templates/Нить — заметка.md` и `.obsidian/templates.json`
+  (создаются, если их ещё нет).
+- Тесты: `import_obsidian_vault_syncs_edits_and_new_notes` и расширенная проверка
+  обратного разбора vault; всего 82 теста.
+
 ## [0.8.1] — 2026-12-27 «Vault из коробки»
 
 ### Добавлено

@@ -319,6 +319,12 @@ pub fn export_obsidian(
         if note.archived {
             all_tags.push("нить/архив".to_string());
         }
+        if let Some(project) = &note.project {
+            all_tags.push(format!("проект/{}", slugify(project)));
+        }
+        if let Some(thread) = &note.thread {
+            all_tags.push(format!("поток/{}", slugify(thread)));
+        }
         for tag in &note.tags {
             if !all_tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
                 all_tags.push(tag.clone());
@@ -619,12 +625,269 @@ pub fn export_obsidian(
         fs::write(&graph_path, graph_text)?;
     }
 
+    // Шаблоны заметок Obsidian (создаются один раз, пользовательские не трогаем).
+    let templates_dir = out_dir.join("Templates");
+    fs::create_dir_all(&templates_dir)?;
+    let template_path = templates_dir.join("Нить — заметка.md");
+    if !template_path.exists() {
+        fs::write(
+            &template_path,
+            "---\nid: 0\nkind: thought\nconfidence: fact\nthread: null\nproject: null\ntags:\n  - нить/мысль\npinned: false\narchived: false\ncreated: {{date:YYYY-MM-DDTHH:mm:ssZ}}\nupdated: {{date:YYYY-MM-DDTHH:mm:ssZ}}\nvisits: 0\n---\n\n# #0 · мысль\n\n",
+        )?;
+    }
+    let templates_cfg = obsidian_dir.join("templates.json");
+    if !templates_cfg.exists() {
+        fs::write(
+            &templates_cfg,
+            "{\n  \"folder\": \"Templates\",\n  \"dateFormat\": \"YYYY-MM-DD\",\n  \"timeFormat\": \"HH:mm\"\n}\n",
+        )?;
+    }
+
     let files = notes.len() + thread_summaries.len() + usize::from(has_inbox) + 2;
     Ok(ObsidianSummary {
         files,
         notes: notes.len(),
         threads: thread_summaries.len(),
         canvas: canvas_name.to_string(),
+    })
+}
+
+fn unquote_yaml(value: &str) -> String {
+    let v = value.trim();
+    if v == "null" || v == "~" {
+        return String::new();
+    }
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        return v[1..v.len() - 1]
+            .replace("\\n", "\n")
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\");
+    }
+    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        return v[1..v.len() - 1].replace("''", "'");
+    }
+    v.to_string()
+}
+
+fn rewrite_obsidian_links_to_nit(body: &str) -> String {
+    // [[NNNN-slug|#12]] → [[#12]]
+    let bytes = body.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b']' {
+                j += 1;
+            }
+            if j + 1 < bytes.len() && bytes[j] == b']' && bytes[j + 1] == b']' {
+                let inner = &body[i + 2..j];
+                if let Some((_, alias)) = inner.split_once('|') {
+                    if let Some(id) = alias.trim().strip_prefix('#') {
+                        if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+                            out.push_str(&format!("[[#{id}]]"));
+                            i = j + 2;
+                            continue;
+                        }
+                    }
+                } else if let Some(id) = inner.trim().strip_prefix("#") {
+                    if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+                        out.push_str(&format!("[[#{id}]]"));
+                        i = j + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        // #99 (пока нет) → [[#99]]
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && body[j..].starts_with(" (пока нет)") {
+                out.push_str(&format!("[[#{}]]", &body[i + 1..j]));
+                i = j + " (пока нет)".len();
+                continue;
+            }
+        }
+        let ch = body[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Разобрать Obsidian-vault «Нити» (`notes/*.md` с YAML frontmatter).
+pub fn parse_obsidian_vault(dir: &Path, now: DateTime<Utc>) -> Result<Vec<Note>> {
+    let notes_dir = dir.join("notes");
+    let mut paths: Vec<_> = fs::read_dir(&notes_dir)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        })
+        .collect();
+    paths.sort();
+    let mut notes = Vec::new();
+    for path in paths {
+        let text = fs::read_to_string(&path)?;
+        if let Some(note) = parse_obsidian_note(&text, now) {
+            notes.push(note);
+        }
+    }
+    Ok(notes)
+}
+
+fn parse_obsidian_note(text: &str, now: DateTime<Utc>) -> Option<Note> {
+    let rest = text.strip_prefix("---\n")?;
+    let end = rest.find("\n---\n")?;
+    let header = &rest[..end];
+    let body_part = &rest[end + 5..];
+
+    let mut id = 0i64;
+    let mut kind = Kind::Thought;
+    let mut confidence = Confidence::Fact;
+    let mut thread: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut in_tags = false;
+    let mut pinned = false;
+    let mut archived = false;
+    let mut created = now;
+    let mut updated = now;
+    let mut visits = 0i64;
+    for line in header.lines() {
+        if let Some(rest) = line.strip_prefix("  - ") {
+            if in_tags {
+                let tag = unquote_yaml(rest);
+                let service = tag.starts_with("нить/")
+                    || tag.starts_with("проект/")
+                    || tag.starts_with("поток/");
+                if !tag.is_empty() && !service && !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+            continue;
+        }
+        in_tags = false;
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "id" => id = value.parse().unwrap_or(0),
+            "kind" => {
+                if let Ok(k) = value.parse::<Kind>() {
+                    kind = k;
+                }
+            }
+            "confidence" => {
+                if let Ok(c) = value.parse::<Confidence>() {
+                    confidence = c;
+                }
+            }
+            "thread" => {
+                let v = unquote_yaml(value);
+                thread = if v == "null" || v.is_empty() {
+                    None
+                } else {
+                    Some(v)
+                };
+            }
+            "project" => {
+                let v = unquote_yaml(value);
+                project = if v == "null" || v.is_empty() {
+                    None
+                } else {
+                    Some(v)
+                };
+            }
+            "tags" => {
+                in_tags = true;
+                // На случай inline-списка tags: [a, b].
+                if value.starts_with('[') && value.ends_with(']') {
+                    for raw in value[1..value.len() - 1].split(',') {
+                        let tag = unquote_yaml(raw);
+                        let service = tag.starts_with("нить/")
+                            || tag.starts_with("проект/")
+                            || tag.starts_with("поток/");
+                        if !tag.is_empty() && !service && !tags.contains(&tag) {
+                            tags.push(tag);
+                        }
+                    }
+                }
+            }
+            "pinned" => pinned = value == "true",
+            "archived" => archived = value == "true",
+            "created" => {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&unquote_yaml(value)) {
+                    created = dt.with_timezone(&Utc);
+                }
+            }
+            "updated" => {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&unquote_yaml(value)) {
+                    updated = dt.with_timezone(&Utc);
+                }
+            }
+            "visits" => visits = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+
+    let mut lines: Vec<&str> = body_part.lines().collect();
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    if lines
+        .first()
+        .is_some_and(|l| l.trim_start().starts_with("# #"))
+    {
+        lines.remove(0);
+    }
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    // Строка метаданных экспорта начинается с даты «27 декабря 2026, 15:39 · …».
+    if let Some(first) = lines.first() {
+        let f = first.trim();
+        if f.contains(" · ")
+            && f.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && (f.contains("нить:")
+                || f.contains("проект:")
+                || f.contains("★ закреплено")
+                || f.contains("в архиве")
+                || f.contains(", "))
+        {
+            lines.remove(0);
+        }
+    }
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    let body = rewrite_obsidian_links_to_nit(lines.join("\n").trim());
+    if body.trim().is_empty() {
+        return None;
+    }
+    Some(Note {
+        id,
+        body: body.trim().to_string(),
+        kind,
+        thread_id: None,
+        thread,
+        project,
+        tags,
+        pinned,
+        archived,
+        created_at: created,
+        updated_at: updated,
+        visits,
+        last_visited_at: None,
+        confidence,
     })
 }
 
@@ -1205,6 +1468,43 @@ mod tests {
                 .any(|e| e["fromNode"] == "thread-1" && e["toNode"] == "note-1"),
             "{edges:?}"
         );
+
+        // Обратный разбор vault: frontmatter, служебные теги отфильтрованы, ссылки снова [[#ID]].
+        let parsed = parse_obsidian_vault(&out, at(27, 17)).unwrap();
+        assert_eq!(parsed.len(), 3);
+        let p1 = parsed.iter().find(|n| n.id == 1).unwrap();
+        assert_eq!(p1.body, "Первая мысль");
+        assert_eq!(p1.kind, Kind::Decision);
+        assert_eq!(p1.confidence, Confidence::Hypothesis);
+        assert_eq!(p1.thread.as_deref(), Some("Память"));
+        assert_eq!(p1.project.as_deref(), Some("Nit"));
+        assert_eq!(p1.tags, vec!["память"]);
+        assert!(p1.pinned);
+        assert_eq!(p1.created_at, at(25, 10));
+        let p2 = parsed.iter().find(|n| n.id == 2).unwrap();
+        assert_eq!(p2.body, "Продолжает [[#1]] и [[#99]]");
+
+        // Синхронизация обратно в базу: существующая заметка обновляется, новая — добавляется.
+        let mut updated = p1.clone();
+        updated.body = "Обновлённая мысль [[#2]]".to_string();
+        updated.confidence = Confidence::Observation;
+        updated.archived = true;
+        let mut fresh = p2.clone();
+        fresh.id = 99;
+        fresh.body = "Новая заметка из Obsidian".to_string();
+        fresh.created_at = at(28, 10);
+        fresh.updated_at = at(28, 10);
+        let summary = store.import_obsidian_notes(&[updated, fresh]).unwrap();
+        assert_eq!(summary.notes_added, 1);
+        assert_eq!(summary.notes_updated, 1);
+        let n1 = store.get_note(1).unwrap();
+        assert_eq!(n1.body, "Обновлённая мысль [[#2]]");
+        assert_eq!(n1.confidence, Confidence::Observation);
+        assert!(n1.archived);
+        let n99 = store.get_note(99).unwrap();
+        assert_eq!(n99.body, "Новая заметка из Obsidian");
+        assert_eq!(n99.thread.as_deref(), Some("Память"));
+        assert_eq!(store.incoming_links(2).unwrap()[0].id, 1);
     }
 
     #[test]

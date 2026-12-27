@@ -877,6 +877,15 @@ fn cmd_export(store: &Store, args: ExportArgs) -> Result<()> {
 
 fn cmd_import(store: &mut Store, path: &Path) -> Result<()> {
     let now = Utc::now();
+    if path.is_dir() && path.join(".obsidian").is_dir() {
+        let notes = export::parse_obsidian_vault(path, now)?;
+        let summary = store.import_obsidian_notes(&notes)?;
+        println!(
+            "✓ Импорт Obsidian: добавлено заметок {}, обновлено {}.",
+            summary.notes_added, summary.notes_updated
+        );
+        return Ok(());
+    }
     if path.is_dir() {
         let (threads, notes) = export::parse_markdown_dir(path, now)?;
         let summary = store.import_export(&threads, &notes)?;

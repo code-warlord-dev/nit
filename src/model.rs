@@ -308,6 +308,7 @@ pub struct ImportSummary {
     pub threads_added: usize,
     pub notes_added: usize,
     pub notes_skipped: usize,
+    pub notes_updated: usize,
 }
 
 /// Тег и число заметок с ним.

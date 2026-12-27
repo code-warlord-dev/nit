@@ -468,6 +468,127 @@ impl Store {
         Ok(summary)
     }
 
+    /// Импорт/синхронизация заметок из Obsidian-vault: существующие ID обновляются
+    /// (текст, вид, уверенность, нить, проект, теги, закрепление, архив), новые — добавляются
+    /// с сохранением ID, если он свободен.
+    pub fn import_obsidian_notes(&mut self, notes: &[Note]) -> Result<ImportSummary> {
+        let mut summary = ImportSummary::default();
+        let tx = self.conn.transaction()?;
+        for note in notes {
+            let body = validate_body(&note.body)?;
+            let thread_id = match note.thread.as_deref() {
+                Some(name) => {
+                    let clean = clean_name(name);
+                    if clean.is_empty() {
+                        None
+                    } else {
+                        Some(ensure_thread_conn(&tx, &clean, note.created_at)?)
+                    }
+                }
+                None => None,
+            };
+            let project = note
+                .project
+                .as_deref()
+                .map(clean_name)
+                .filter(|s| !s.is_empty());
+            let project_key = project.as_deref().map(normalize_key);
+            let tags = normalize_tags(&note.tags)?;
+            let exists: Option<i64> = if note.id > 0 {
+                tx.query_row("SELECT id FROM notes WHERE id = ?1", [note.id], |row| {
+                    row.get(0)
+                })
+                .optional()?
+            } else {
+                None
+            };
+            let id = if exists.is_some() {
+                tx.execute(
+                    "UPDATE notes SET thread_id = ?1, body = ?2, kind = ?3, project = ?4, \
+                     project_key = ?5, pinned = ?6, archived = ?7, created_at = ?8, \
+                     updated_at = ?9, confidence = ?10 WHERE id = ?11",
+                    params![
+                        thread_id,
+                        body,
+                        note.kind.as_str(),
+                        project,
+                        project_key,
+                        note.pinned as i64,
+                        note.archived as i64,
+                        ts(note.created_at),
+                        ts(note.updated_at),
+                        note.confidence.as_str(),
+                        note.id,
+                    ],
+                )?;
+                tx.execute("DELETE FROM note_tags WHERE note_id = ?1", [note.id])?;
+                note.id
+            } else {
+                if note.id > 0 {
+                    tx.execute(
+                        "INSERT INTO notes (id, thread_id, body, kind, project, project_key, pinned, \
+                         archived, created_at, updated_at, visits, last_visited_at, confidence) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        params![
+                            note.id,
+                            thread_id,
+                            body,
+                            note.kind.as_str(),
+                            project,
+                            project_key,
+                            note.pinned as i64,
+                            note.archived as i64,
+                            ts(note.created_at),
+                            ts(note.updated_at),
+                            note.visits,
+                            note.last_visited_at.map(ts),
+                            note.confidence.as_str(),
+                        ],
+                    )?;
+                    summary.notes_added += 1;
+                    note.id
+                } else {
+                    tx.execute(
+                        "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, \
+                         archived, created_at, updated_at, visits, last_visited_at, confidence) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        params![
+                            thread_id,
+                            body,
+                            note.kind.as_str(),
+                            project,
+                            project_key,
+                            note.pinned as i64,
+                            note.archived as i64,
+                            ts(note.created_at),
+                            ts(note.updated_at),
+                            note.visits,
+                            note.last_visited_at.map(ts),
+                            note.confidence.as_str(),
+                        ],
+                    )?;
+                    summary.notes_added += 1;
+                    tx.last_insert_rowid()
+                }
+            };
+            if exists.is_some() {
+                summary.notes_updated += 1;
+            }
+            for tag in &tags {
+                attach_tag(&tx, id, tag)?;
+            }
+            if exists.is_some() {
+                cleanup_tags(&tx)?;
+            }
+            sync_links(&tx, id, &body)?;
+        }
+        tx.commit()?;
+        if summary.notes_added > 0 || summary.notes_updated > 0 || summary.threads_added > 0 {
+            self.backup_after_write();
+        }
+        Ok(summary)
+    }
+
     /// Удалить заметку навсегда. Осиротевшие теги вычищаются.
     pub fn delete_note(&mut self, id: i64) -> Result<()> {
         let tx = self.conn.transaction()?;

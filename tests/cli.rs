@@ -812,6 +812,88 @@ fn export_obsidian_vault() {
 }
 
 #[test]
+fn import_obsidian_vault_syncs_edits_and_new_notes() {
+    let ctx = Ctx::new();
+    ctx.ok(&[
+        "add",
+        "Исходная мысль",
+        "--thread",
+        "Память",
+        "--tag",
+        "память",
+        "--project",
+        "Nit",
+        "--confidence",
+        "гипотеза",
+    ]);
+    ctx.ok(&["add", "Ссылка на [[#1]]"]);
+    let vault = ctx.dir.path().join("vault");
+    ctx.ok(&[
+        "export",
+        "--format",
+        "obsidian",
+        "--out",
+        vault.to_str().unwrap(),
+    ]);
+
+    // Проверяем новые теги, шаблон и настройки Obsidian.
+    let notes_dir = vault.join("notes");
+    let note1_file = std::fs::read_dir(&notes_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("0001-")
+        })
+        .unwrap();
+    let note1 = std::fs::read_to_string(&note1_file).unwrap();
+    assert!(note1.contains("- \"проект/nit\""), "{note1}");
+    assert!(note1.contains("- \"поток/память\""), "{note1}");
+    assert!(
+        note1.contains("- \"нить/решение\"") || note1.contains("- \"нить/мысль\""),
+        "{note1}"
+    );
+    assert!(vault.join("Templates/Нить — заметка.md").is_file());
+    assert!(vault.join(".obsidian/templates.json").is_file());
+
+    // Правим заметку в vault, как это сделал бы человек в Obsidian.
+    let edited = note1.replace("Исходная мысль", "Исправленная мысль в Obsidian [[#2]]");
+    std::fs::write(&note1_file, edited).unwrap();
+    // Добавляем новую заметку в формате Obsidian.
+    let fresh = vault.join("notes/0099-obsidian.md");
+    std::fs::write(
+        &fresh,
+        "---\nid: 99\nkind: finding\nconfidence: observation\nthread: \"Память\"\nproject: Nit\ntags:\n  - \"obsidian\"\n  - \"нить/находка\"\npinned: true\narchived: false\ncreated: 2026-12-27T19:00:00Z\nupdated: 2026-12-27T19:05:00Z\nvisits: 0\n---\n\n# #99 · находка\n\nНовая мысль из Obsidian, ссылается на [[0001-мысль|#1]].\n",
+    )
+    .unwrap();
+
+    let out = ctx.ok(&["import", vault.to_str().unwrap()]);
+    assert!(
+        out.contains("Импорт Obsidian: добавлено заметок 1, обновлено 2"),
+        "{out}"
+    );
+    let show1 = ctx.ok(&["show", "1"]);
+    assert!(
+        show1.contains("Исправленная мысль в Obsidian [[#2]]"),
+        "{show1}"
+    );
+    assert!(show1.contains("Уверенность: гипотеза"), "{show1}");
+    assert!(show1.contains("Ссылаются:"), "{show1}");
+    assert!(show1.contains("#2"), "{show1}");
+    assert!(show1.contains("#99"), "{show1}");
+    let show99 = ctx.ok(&["show", "99"]);
+    assert!(show99.contains("Новая мысль из Obsidian"), "{show99}");
+    assert!(show99.contains("ссылается на [[#1]]"), "{show99}");
+    assert!(show99.contains("Уверенность: наблюдение"), "{show99}");
+    assert!(show99.contains("Нить: Память"), "{show99}");
+    assert!(show99.contains("★ закреплено"), "{show99}");
+    assert!(show99.contains("obsidian"), "{show99}");
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);
