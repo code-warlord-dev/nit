@@ -111,7 +111,7 @@ nit export --format json --out nit-backup.json
 | `nit tags` | Список тегов. |
 | `nit revisit [-l N]` | Показать до N заметок, к которым стоит вернуться (по умолчанию 3), с причиной: «вопрос без ответа», «ещё не открывали» или «давно не возвращались». |
 | `nit stats` | Статистика. |
-| `nit export [-o PATH] [-f md\|json]` | Экспорт в Markdown (каталог) или JSON (файл / stdout). |
+| `nit export [-o PATH] [-f md\|json]` | Экспорт в Markdown (каталог; устаревшие файлы прошлого экспорта удаляются по `.nit-export.json`, чужие не трогаются) или JSON (файл / stdout). |
 | `nit tui` | Терминальный интерфейс. |
 
 Виды заметок: `thought` (мысль), `decision` (решение), `question` (вопрос), `finding` (находка).
