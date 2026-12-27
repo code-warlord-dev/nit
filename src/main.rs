@@ -48,6 +48,14 @@ enum Cmd {
         /// Номер заметки
         id: i64,
     },
+    /// Похожие заметки: TF-IDF по тексту + ссылки, общие теги и нить
+    Related {
+        /// Номер заметки
+        id: i64,
+        /// Сколько похожих показать
+        #[arg(short, long, default_value_t = 5, value_parser = clap::value_parser!(u16).range(1..=100))]
+        limit: u16,
+    },
     /// Найти заметки (полнотекстовый поиск)
     Search(SearchArgs),
     /// Отредактировать текст заметки в $EDITOR
@@ -318,6 +326,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::List(args) => cmd_list(&store, args),
         Cmd::Show { id } => cmd_show(&mut store, id),
         Cmd::Links { id } => cmd_links(&store, id),
+        Cmd::Related { id, limit } => cmd_related(&store, id, limit as usize),
         Cmd::Search(args) => cmd_search(&store, args),
         Cmd::Edit { id } => cmd_edit(&mut store, id),
         Cmd::Tag { id, tags } => cmd_tag(&mut store, id, &tags),
@@ -519,6 +528,40 @@ fn cmd_links(store: &Store, id: i64) -> Result<()> {
             print_link_line(source, &now);
         }
     }
+    Ok(())
+}
+
+fn cmd_related(store: &Store, id: i64, limit: usize) -> Result<()> {
+    let now = Utc::now();
+    let note = store.get_note(id)?;
+    let items = insights::related(store, id, limit)?;
+    if items.is_empty() {
+        println!("Похожих заметок для #{} не найдено.", note.id);
+        return Ok(());
+    }
+    println!("Похожие заметки для #{}:\n", note.id);
+    for item in &items {
+        println!(
+            "  #{:<4} {:.2}  {}  {}  {}",
+            item.note.id,
+            item.score,
+            fit_left(item.note.kind.label(), 8),
+            fit_left(item.note.thread.as_deref().unwrap_or("—"), 18),
+            truncate_chars(&collapse_ws(&item.note.body), 56)
+        );
+        let mut reasons: Vec<String> = vec![format!("текст {:.2}", item.text_score)];
+        if item.linked {
+            reasons.push("ссылка +0.20".to_string());
+        }
+        if item.shared_tags > 0 {
+            reasons.push(format!("общие теги: {}", item.shared_tags));
+        }
+        if item.same_thread {
+            reasons.push("та же нить".to_string());
+        }
+        println!("      {}", reasons.join(" · "));
+    }
+    let _ = now;
     Ok(())
 }
 
@@ -981,6 +1024,7 @@ complete -c nit -n "__fish_use_subcommand" -a add -d "Записать заме�
 complete -c nit -n "__fish_use_subcommand" -a list -d "Показать заметки"
 complete -c nit -n "__fish_use_subcommand" -a show -d "Показать заметку целиком"
 complete -c nit -n "__fish_use_subcommand" -a links -d "Связи заметки"
+complete -c nit -n "__fish_use_subcommand" -a related -d "Похожие заметки"
 complete -c nit -n "__fish_use_subcommand" -a search -d "Полнотекстовый поиск"
 complete -c nit -n "__fish_use_subcommand" -a edit -d "Редактировать в \$EDITOR"
 complete -c nit -n "__fish_use_subcommand" -a tag -d "Изменить теги"
@@ -1039,7 +1083,7 @@ _nit_completion() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     subcmd="${COMP_WORDS[1]}"
-    local cmds="add list show links search edit tag pin unpin archive restore rm move threads thread tags revisit stats insights export import tui completions"
+    local cmds="add list show links related search edit tag pin unpin archive restore rm move threads thread tags revisit stats insights export import tui completions"
     local global="--db --backup-dir --version --help"
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$cmds $global" -- "$cur") )
@@ -1072,6 +1116,7 @@ _nit() {
         'list:Показать заметки'
         'show:Показать заметку целиком'
         'links:Связи заметки'
+        'related:Похожие заметки'
         'search:Полнотекстовый поиск'
         'edit:Редактировать в $EDITOR'
         'tag:Изменить теги'

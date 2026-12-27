@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::model::{Confidence, Kind, Note, NoteFilter, Scope};
 use crate::store::Store;
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Заметка с оценкой центральности (PageRank).
 #[derive(Debug, Clone, PartialEq)]
@@ -225,6 +225,123 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
     })
 }
 
+/// Похожая заметка с разбивкой оценки.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelatedNote {
+    pub note: Note,
+    pub score: f64,
+    pub text_score: f64,
+    pub linked: bool,
+    pub shared_tags: usize,
+    pub same_thread: bool,
+}
+
+fn tokenize(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+        .map(|w| w.to_lowercase())
+        .collect()
+}
+
+fn tfidf_vectors(notes: &[Note]) -> Vec<HashMap<String, f64>> {
+    let docs: Vec<Vec<String>> = notes.iter().map(|n| tokenize(&n.body)).collect();
+    let n = docs.len() as f64;
+    let mut df: HashMap<String, f64> = HashMap::new();
+    for doc in &docs {
+        let unique: HashSet<&String> = doc.iter().collect();
+        for term in unique {
+            *df.entry(term.clone()).or_insert(0.0) += 1.0;
+        }
+    }
+    docs.iter()
+        .map(|doc| {
+            let mut tf: HashMap<String, f64> = HashMap::new();
+            for term in doc {
+                *tf.entry(term.clone()).or_insert(0.0) += 1.0;
+            }
+            tf.into_iter()
+                .map(|(term, count)| {
+                    let idf = (n / df.get(&term).copied().unwrap_or(1.0)).ln() + 1.0;
+                    (term, count * idf)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn cosine(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
+    let mut dot = 0.0;
+    for (term, va) in a {
+        if let Some(vb) = b.get(term) {
+            dot += va * vb;
+        }
+    }
+    let na = a.values().map(|v| v * v).sum::<f64>().sqrt();
+    let nb = b.values().map(|v| v * v).sum::<f64>().sqrt();
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
+}
+
+/// Найти похожие активные заметки для `id`:
+/// `score = 0.65·tfidf_cosine + 0.20·прямая_ссылка + 0.10·общие_теги + 0.05·та_же_нить`.
+pub fn related(store: &Store, id: i64, limit: usize) -> Result<Vec<RelatedNote>> {
+    let target = store.get_note(id)?;
+    let mut pool = store.list_notes(&NoteFilter {
+        scope: Scope::Active,
+        ..Default::default()
+    })?;
+    if !pool.iter().any(|n| n.id == id) {
+        pool.push(target.clone());
+    }
+    let vectors = tfidf_vectors(&pool);
+    let target_idx = pool.iter().position(|n| n.id == id).unwrap();
+    let edges = store.all_links()?;
+    let target_tags: HashSet<String> = target.tags.iter().map(|t| t.to_lowercase()).collect();
+
+    let mut out: Vec<RelatedNote> = Vec::new();
+    for (idx, note) in pool.iter().enumerate() {
+        if note.id == id {
+            continue;
+        }
+        let text_score = cosine(&vectors[target_idx], &vectors[idx]);
+        let linked = edges
+            .iter()
+            .any(|(a, b)| (*a == id && *b == note.id) || (*a == note.id && *b == id));
+        let shared_tags = note
+            .tags
+            .iter()
+            .filter(|t| target_tags.contains(&t.to_lowercase()))
+            .count();
+        let same_thread = target.thread_id.is_some() && target.thread_id == note.thread_id;
+        let score = 0.65 * text_score
+            + if linked { 0.20 } else { 0.0 }
+            + 0.10 * (shared_tags as f64 / 2.0).min(1.0)
+            + if same_thread { 0.05 } else { 0.0 };
+        if score < 0.01 {
+            continue;
+        }
+        out.push(RelatedNote {
+            note: note.clone(),
+            score,
+            text_score,
+            linked,
+            shared_tags,
+            same_thread,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.note.id.cmp(&a.note.id))
+    });
+    out.truncate(limit);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +412,48 @@ mod tests {
         assert!(decision.evidence > 0.0);
         assert!(decision.maturity.unwrap() > 0.5);
         assert!(decision.reliability > 0.6);
+    }
+
+    #[test]
+    fn related_finds_text_neighbours_and_boosts_links() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_note(
+                &NewNote::new("SQLite FTS5 триграммы и поиск по памяти")
+                    .thread("Память")
+                    .tags(["поиск", "sqlite"]),
+                at(20, 10),
+            )
+            .unwrap();
+        store
+            .add_note(
+                &NewNote::new("SQLite FTS5 поиск по русским подстрокам")
+                    .thread("Память")
+                    .tags(["поиск"]),
+                at(21, 10),
+            )
+            .unwrap();
+        store
+            .add_note(&NewNote::new("Рецепт борща со сметаной"), at(22, 10))
+            .unwrap();
+        store
+            .add_note(
+                &NewNote::new("Ссылка на [[#3]] без общих слов").thread("Другое"),
+                at(23, 10),
+            )
+            .unwrap();
+
+        let items = related(&store, 1, 5).unwrap();
+        assert_eq!(items[0].note.id, 2, "{items:?}");
+        assert!(items[0].text_score > 0.2);
+        assert!(!items[0].linked);
+        assert!(items[0].shared_tags >= 1);
+        assert!(!items.iter().any(|item| item.note.id == 3));
+        let linked = related(&store, 3, 5).unwrap();
+        assert!(linked.iter().any(|item| item.note.id == 4 && item.linked));
+        assert_eq!(
+            related(&store, 999, 5).unwrap_err().to_string(),
+            "заметка #999 не найдена"
+        );
     }
 }

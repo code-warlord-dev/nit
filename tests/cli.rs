@@ -946,6 +946,37 @@ fn insights_show_graph_and_decision_analysis() {
 }
 
 #[test]
+fn related_finds_similar_notes() {
+    let ctx = Ctx::new();
+    ctx.ok(&[
+        "add",
+        "SQLite FTS5 триграммы и поиск по памяти",
+        "--thread",
+        "Память",
+        "--tag",
+        "поиск",
+    ]);
+    ctx.ok(&[
+        "add",
+        "SQLite FTS5 поиск по русским подстрокам",
+        "--thread",
+        "Память",
+        "--tag",
+        "поиск",
+    ]);
+    ctx.ok(&["add", "Рецепт борща со сметаной"]);
+    let out = ctx.ok(&["related", "1", "--limit", "3"]);
+    assert!(out.contains("Похожие заметки для #1"), "{out}");
+    assert!(out.contains("#2"), "{out}");
+    assert!(out.contains("текст"), "{out}");
+    assert!(out.contains("общие теги"), "{out}");
+    assert!(!out.contains("Рецепт борща"), "{out}");
+    let (code, stderr) = ctx.fail(&["related", "99"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("заметка #99 не найдена"), "{stderr}");
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);
