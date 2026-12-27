@@ -1024,10 +1024,12 @@ fn cmd_insights(store: &Store, limit: usize) -> Result<()> {
     }
     for item in &data.non_facts {
         println!(
-            "  #{:<4} [{}] достоверность {:.2}  {}",
+            "  #{:<4} [{}] достоверность {:.2} (за: {:.1} · против: {:.1})  {}",
             item.note.id,
             item.note.confidence.label(),
             item.reliability,
+            item.support,
+            item.contradict,
             truncate_chars(&collapse_ws(&item.note.body), 54)
         );
     }
@@ -1038,11 +1040,12 @@ fn cmd_insights(store: &Store, limit: usize) -> Result<()> {
     }
     for item in &data.mature_decisions {
         println!(
-            "  #{:<4} зрелость {:.2} · достоверность {:.2} · доказательств {:.1}  {}",
+            "  #{:<4} зрелость {:.2} · достоверность {:.2} · за/против {:.1}/{:.1}  {}",
             item.note.id,
             item.maturity.unwrap_or(0.0),
             item.reliability,
-            item.evidence,
+            item.support,
+            item.contradict,
             truncate_chars(&collapse_ws(&item.note.body), 46)
         );
     }

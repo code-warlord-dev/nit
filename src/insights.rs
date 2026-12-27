@@ -19,7 +19,10 @@ pub struct RankedNote {
 pub struct ScoredNote {
     pub note: Note,
     pub reliability: f64,
+    /// Чистые доказательства: support − contradict.
     pub evidence: f64,
+    pub support: f64,
+    pub contradict: f64,
     pub maturity: Option<f64>,
 }
 
@@ -128,7 +131,8 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
             )
         })
         .collect();
-    let mut evidence_in: HashMap<i64, f64> = HashMap::new();
+    let mut support_in: HashMap<i64, f64> = HashMap::new();
+    let mut contradict_in: HashMap<i64, f64> = HashMap::new();
     let mut outgoing_count: HashMap<i64, f64> = HashMap::new();
     for &(from, to) in &edges {
         *outgoing_count.entry(from).or_insert(0.0) += 1.0;
@@ -145,22 +149,27 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
                 .get(&from)
                 .and_then(|links| links.iter().find(|(id, _)| *id == to))
                 .and_then(|(_, rel)| rel.as_deref());
-            let sign = match relation {
+            let negative = match relation {
                 Some(rel) => {
                     let lower = rel.to_lowercase();
-                    if lower.contains("опроверг")
+                    lower.contains("опроверг")
                         || lower.contains("contradict")
                         || lower.contains("не согласен")
-                    {
-                        -1.0
-                    } else {
-                        1.0
-                    }
                 }
-                None => 1.0,
+                None => false,
             };
-            *evidence_in.entry(to).or_insert(0.0) += weight * sign;
+            if negative {
+                *contradict_in.entry(to).or_insert(0.0) += weight;
+            } else {
+                *support_in.entry(to).or_insert(0.0) += weight;
+            }
         }
+    }
+    let mut evidence_in: HashMap<i64, f64> = HashMap::new();
+    for id in support_in.keys().chain(contradict_in.keys()) {
+        let support = support_in.get(id).copied().unwrap_or(0.0);
+        let contradict = contradict_in.get(id).copied().unwrap_or(0.0);
+        evidence_in.insert(*id, support - contradict);
     }
 
     let ranks = pagerank(&notes, &edges);
@@ -203,6 +212,8 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
                 note: note.clone(),
                 reliability: reliability.clamp(0.0, 1.0),
                 evidence,
+                support: support_in.get(&note.id).copied().unwrap_or(0.0),
+                contradict: contradict_in.get(&note.id).copied().unwrap_or(0.0),
                 maturity,
             }
         })
@@ -543,6 +554,10 @@ mod tests {
         assert!(reliability(&s1) > 0.35);
         assert!(reliability(&s2) < reliability(&s1));
         assert!(reliability(&s2) >= 0.0);
+        let c1 = s1.non_facts.iter().find(|i| i.note.id == 1).unwrap();
+        let c2 = s2.non_facts.iter().find(|i| i.note.id == 1).unwrap();
+        assert!(c1.support > 0.0 && c1.contradict == 0.0);
+        assert!(c2.support == 0.0 && c2.contradict > 0.0);
     }
 
     #[test]
