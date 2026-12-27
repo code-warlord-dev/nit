@@ -217,6 +217,60 @@ fn note_file_stem(note: &Note) -> String {
     format!("{:04}-{}", note.id, slug)
 }
 
+/// Достаёт `id` из YAML-frontmatter файла заметки Obsidian-экспорта.
+fn obsidian_frontmatter_id(content: &str) -> Option<i64> {
+    let rest = content.strip_prefix("---\n")?;
+    let end = rest.find("\n---\n")?;
+    rest[..end]
+        .lines()
+        .find_map(|line| line.strip_prefix("id: ")?.trim().parse().ok())
+}
+
+/// Удаляет устаревшие файлы заметок с тем же `id` (например, после смены текста/slug).
+fn remove_stale_obsidian_note_files(
+    notes_dir: &Path,
+    current: &HashMap<i64, String>,
+) -> Result<()> {
+    for entry in fs::read_dir(notes_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(id) = obsidian_frontmatter_id(&content) else {
+            continue;
+        };
+        if !file_name.starts_with(&format!("{id:04}-")) {
+            continue;
+        }
+        let expected = current.get(&id).map(|stem| format!("{stem}.md"));
+        if expected.as_deref() != Some(file_name) {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Удаляет MOC «Без нити», если в базе больше нет заметок без нити.
+fn remove_stale_inbox_moc(threads_dir: &Path) -> Result<()> {
+    let path = threads_dir.join("без-нити.md");
+    if !path.is_file() {
+        return Ok(());
+    }
+    if let Ok(content) = fs::read_to_string(&path) {
+        if content.starts_with("---\ntype: inbox\n") {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn rewrite_links_to_obsidian(body: &str, names: &HashMap<i64, String>) -> String {
     let bytes = body.as_bytes();
     let mut out = String::new();
@@ -409,6 +463,7 @@ pub fn export_obsidian(
         md.push('\n');
         fs::write(notes_dir.join(format!("{stem}.md")), md)?;
     }
+    remove_stale_obsidian_note_files(&notes_dir, &note_names)?;
 
     // MOC-файлы нитей.
     let mut moc_bodies: HashMap<Option<i64>, String> = HashMap::new();
@@ -477,6 +532,8 @@ pub fn export_obsidian(
             ));
         }
         fs::write(threads_dir.join(format!("{inbox_stem}.md")), &md)?;
+    } else {
+        remove_stale_inbox_moc(&threads_dir)?;
     }
 
     // README / точка входа.
@@ -1629,6 +1686,35 @@ mod tests {
         assert_eq!(n99.body, "Новая заметка из Obsidian");
         assert_eq!(n99.thread.as_deref(), Some("Память"));
         assert_eq!(store.incoming_links(2).unwrap()[0].id, 1);
+    }
+
+    #[test]
+    fn obsidian_reexport_removes_stale_note_and_inbox_files() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_thread("Т", "", at(25, 9)).unwrap();
+        let note = store
+            .add_note(&NewNote::new("Первая мысль"), at(25, 10))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("vault");
+
+        export_obsidian(&store, &out, at(27, 15)).unwrap();
+        assert!(out.join("notes/0001-первая-мысль.md").is_file());
+        assert!(out.join("threads/без-нити.md").is_file());
+
+        store
+            .update_body(note.id, "Совсем новый заголовок", at(27, 16))
+            .unwrap();
+        store.move_note(note.id, Some("Т"), at(27, 16)).unwrap();
+        export_obsidian(&store, &out, at(27, 17)).unwrap();
+
+        assert!(!out.join("notes/0001-первая-мысль.md").exists());
+        assert!(out.join("notes/0001-совсем-новый-заголовок.md").is_file());
+        assert!(!out.join("threads/без-нити.md").exists());
+        assert!(out.join("threads/0001-т.md").is_file());
+        let parsed = parse_obsidian_vault(&out, at(27, 18)).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].body, "Совсем новый заголовок");
     }
 
     #[test]

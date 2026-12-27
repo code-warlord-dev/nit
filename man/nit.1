@@ -1,4 +1,4 @@
-.TH NIT 1 "2026-12-27" "nit 0.17.0" "Руководство пользователя"
+.TH NIT 1 "2026-12-27" "nit 0.20.1" "Руководство пользователя"
 .SH NAME
 nit \- личная память, которая переживает сессию
 .SH SYNOPSIS
@@ -102,7 +102,9 @@ PageRank и незавершённости.
 .TP
 .BI export " [\-o PATH] [\-f md|json|obsidian]"
 Экспорт в Markdown по нитям, полный JSON-бэкап или Obsidian-vault (заметки с frontmatter,
-wikilinks, MOC-нити, \fBКарта.canvas\fR, \fBДашборд.md\fR, шаблоны и настройки Obsidian).
+wikilinks, MOC-нити, \fBКарта.canvas\fR, \fBДашборд.md\fR, шаблоны и настройки Obsidian;
+повторный экспорт удаляет устаревшие файлы заметок с тем же \fBid\fR и лишний
+\fBthreads/без-нити.md\fR).
 .TP
 .BI import " PATH"
 Импорт из JSON-бэкапа, Markdown-экспорта или Obsidian-vault (каталог с \fB.obsidian/\fR):
