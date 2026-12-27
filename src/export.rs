@@ -311,13 +311,22 @@ pub fn export_obsidian(
             Some(project) => md.push_str(&format!("project: {}\n", yaml_escape(project))),
             None => md.push_str("project: null\n"),
         }
-        if note.tags.is_empty() {
-            md.push_str("tags: []\n");
-        } else {
-            md.push_str("tags:\n");
-            for tag in &note.tags {
-                md.push_str(&format!("  - {}\n", yaml_escape(tag)));
+        // Служебные теги для графа Obsidian: вид, уверенность, архив + личные теги.
+        let mut all_tags: Vec<String> = vec![format!("нить/{}", note.kind.label())];
+        if note.confidence != Confidence::Fact {
+            all_tags.push(format!("нить/{}", note.confidence.label()));
+        }
+        if note.archived {
+            all_tags.push("нить/архив".to_string());
+        }
+        for tag in &note.tags {
+            if !all_tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                all_tags.push(tag.clone());
             }
+        }
+        md.push_str("tags:\n");
+        for tag in &all_tags {
+            md.push_str(&format!("  - {}\n", yaml_escape(tag)));
         }
         md.push_str(&format!("pinned: {}\n", note.pinned));
         md.push_str(&format!("archived: {}\n", note.archived));
@@ -562,6 +571,53 @@ pub fn export_obsidian(
     let mut canvas_text = serde_json::to_string_pretty(&canvas)?;
     canvas_text.push('\n');
     fs::write(out_dir.join(canvas_name), canvas_text)?;
+
+    // Настройки Obsidian по умолчанию: если пользователь уже настроил vault — не трогаем.
+    let obsidian_dir = out_dir.join(".obsidian");
+    fs::create_dir_all(&obsidian_dir)?;
+    let app_path = obsidian_dir.join("app.json");
+    if !app_path.exists() {
+        fs::write(
+            &app_path,
+            "{\n  \"strictLineBreaks\": false,\n  \"readableLineLength\": true,\n  \"showInlineTitle\": false,\n  \"newLinkFormat\": \"shortest\",\n  \"useMarkdownLinks\": false,\n  \"alwaysUpdateLinks\": true\n}\n",
+        )?;
+    }
+    let graph_path = obsidian_dir.join("graph.json");
+    if !graph_path.exists() {
+        let graph = serde_json::json!({
+            "collapse-filter": false,
+            "search": "",
+            "showTags": true,
+            "showAttachments": false,
+            "hideUnresolved": false,
+            "showOrphans": true,
+            "collapse-color-groups": false,
+            "colorGroups": [
+                {"query": "tag:#нить/решение", "color": {"a": 1, "rgb": 0xE0A04Fu32}},
+                {"query": "tag:#нить/вопрос", "color": {"a": 1, "rgb": 0x5B8DEFu32}},
+                {"query": "tag:#нить/находка", "color": {"a": 1, "rgb": 0x6FAF7Au32}},
+                {"query": "tag:#нить/мысль", "color": {"a": 1, "rgb": 0x9AA4B2u32}},
+                {"query": "tag:#нить/гипотеза", "color": {"a": 1, "rgb": 0xD96161u32}},
+                {"query": "tag:#нить/наблюдение", "color": {"a": 1, "rgb": 0x9B7FC7u32}},
+                {"query": "path:threads", "color": {"a": 1, "rgb": 0xD6B36Au32}}
+            ],
+            "collapse-display": false,
+            "showArrow": true,
+            "textFadeMultiplier": 0,
+            "nodeSizeMultiplier": 1,
+            "lineSizeMultiplier": 1,
+            "collapse-forces": false,
+            "centerStrength": 0.518713248970312,
+            "repelStrength": 10,
+            "linkStrength": 1,
+            "linkDistance": 250,
+            "scale": 1,
+            "close": true
+        });
+        let mut graph_text = serde_json::to_string_pretty(&graph)?;
+        graph_text.push('\n');
+        fs::write(&graph_path, graph_text)?;
+    }
 
     let files = notes.len() + thread_summaries.len() + usize::from(has_inbox) + 2;
     Ok(ObsidianSummary {
@@ -1099,8 +1155,20 @@ mod tests {
         assert!(note1.contains("id: 1"), "{note1}");
         assert!(note1.contains("confidence: hypothesis"), "{note1}");
         assert!(note1.contains("- \"память\""), "{note1}");
+        assert!(note1.contains("- \"нить/решение\""), "{note1}");
+        assert!(note1.contains("- \"нить/гипотеза\""), "{note1}");
         assert!(note1.contains("[[threads/0001-память|Память]]"), "{note1}");
         assert!(note1.contains("Первая мысль"), "{note1}");
+        assert!(out.join(".obsidian/app.json").is_file());
+        let graph_text = fs::read_to_string(out.join(".obsidian/graph.json")).unwrap();
+        assert!(graph_text.contains("tag:#нить/решение"), "{graph_text}");
+        // Пользовательские настройки Obsidian не перезаписываются.
+        fs::write(out.join(".obsidian/graph.json"), "{\"custom\": true}\n").unwrap();
+        export_obsidian(&store, &out, at(27, 16)).unwrap();
+        assert_eq!(
+            fs::read_to_string(out.join(".obsidian/graph.json")).unwrap(),
+            "{\"custom\": true}\n"
+        );
 
         let note2_name = fs::read_dir(out.join("notes"))
             .unwrap()
