@@ -1069,13 +1069,17 @@ fn cmd_insights(store: &Store, limit: usize) -> Result<()> {
         data.calibration.current_observations
     );
     let rate = if data.calibration.hypotheses_total > 0 {
-        data.calibration.became_fact as f64 / data.calibration.hypotheses_total as f64 * 100.0
+        data.calibration.moved_to_fact as f64 / data.calibration.hypotheses_total as f64 * 100.0
     } else {
         0.0
     };
     println!(
-        "  гипотез всего: {} · подтвердились фактом: {} ({:.0}%)",
-        data.calibration.hypotheses_total, data.calibration.became_fact, rate
+        "  гипотез всего: {} · переведены в факт: {} ({:.0}%)",
+        data.calibration.hypotheses_total, data.calibration.moved_to_fact, rate
+    );
+    println!(
+        "  (перевод — смена уверенности, а не проверка; доказательства — \
+         входящие ссылки «подтверждает»/«опровергает»)"
     );
 
     println!("\nЗрелость решений (топ):");

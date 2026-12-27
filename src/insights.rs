@@ -40,13 +40,17 @@ pub struct Insights {
 }
 
 /// Калибровка уверенности по журналу изменений.
+///
+/// `moved_to_fact` — сколько заметок, когда-либо бывших гипотезами, сейчас имеют
+/// уверенность «факт». Это пользовательская классификация, а не независимая проверка:
+/// подтверждение и опровержение считаются отдельно по входящим ссылкам.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Calibration {
     pub current_facts: usize,
     pub current_hypotheses: usize,
     pub current_observations: usize,
     pub hypotheses_total: usize,
-    pub became_fact: usize,
+    pub moved_to_fact: usize,
 }
 
 fn confidence_prior(confidence: Confidence) -> f64 {
@@ -297,7 +301,7 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
             .filter(|n| n.confidence == Confidence::Observation)
             .count(),
         hypotheses_total: ever_hypothesis.len(),
-        became_fact: ever_hypothesis
+        moved_to_fact: ever_hypothesis
             .iter()
             .filter(|id| current_fact_ids.contains(id))
             .count(),

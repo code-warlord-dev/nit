@@ -1116,7 +1116,11 @@ fn confidence_command_and_calibration() {
         "{insights}"
     );
     assert!(
-        insights.contains("гипотез всего: 1 · подтвердились фактом: 1 (100%)"),
+        insights.contains("гипотез всего: 1 · переведены в факт: 1 (100%)"),
+        "{insights}"
+    );
+    assert!(
+        insights.contains("перевод — смена уверенности, а не проверка; доказательства"),
         "{insights}"
     );
 }
