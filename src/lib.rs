@@ -5,6 +5,7 @@ pub mod editor;
 pub mod error;
 pub mod export;
 pub mod format;
+pub mod insights;
 pub mod model;
 pub mod store;
 pub mod tui;

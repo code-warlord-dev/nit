@@ -911,6 +911,41 @@ fn completions_for_fish_bash_zsh() {
 }
 
 #[test]
+fn insights_show_graph_and_decision_analysis() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Почему небо синее?", "--kind", "вопрос"]);
+    ctx.ok(&[
+        "add",
+        "Решение: рассеяние света [[#1]]",
+        "--kind",
+        "решение",
+        "--confidence",
+        "факт",
+    ]);
+    ctx.ok(&[
+        "add",
+        "Находка: эксперимент подтверждает [[#2]]",
+        "--kind",
+        "находка",
+        "--confidence",
+        "наблюдение",
+    ]);
+    ctx.ok(&["add", "Ещё один открытый вопрос?"]);
+
+    let out = ctx.ok(&["insights", "--limit", "5"]);
+    assert!(out.contains("Нить · инсайты"), "{out}");
+    assert!(out.contains("Самые связные (PageRank)"), "{out}");
+    assert!(out.contains("Вопросы без ответа"), "{out}");
+    assert!(out.contains("#4"), "{out}");
+    assert!(out.contains("Гипотезы и наблюдения"), "{out}");
+    assert!(out.contains("Зрелость решений"), "{out}");
+    assert!(out.contains("зрелость"), "{out}");
+    assert!(out.contains("#2"), "{out}");
+    let (code, _) = ctx.fail(&["insights", "--limit", "0"]);
+    assert_eq!(code, Some(2));
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);

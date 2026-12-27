@@ -1040,6 +1040,15 @@ impl Store {
         Ok(())
     }
 
+    /// Все рёбра графа ссылок (from_note_id, to_note_id) — для аналитики.
+    pub fn all_links(&self) -> Result<Vec<(i64, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT from_note_id, to_note_id FROM note_links")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     // ------------------------------------------------------------------
     // Перечитывание
     // ------------------------------------------------------------------

@@ -4,6 +4,7 @@ use nit::editor::{self, EditOutcome};
 use nit::error::{NitError, Result};
 use nit::export;
 use nit::format::{collapse_ws, fit_left, format_full, format_short, plural_ru, truncate_chars};
+use nit::insights;
 use nit::model::{Confidence, Kind, NewNote, Note, NoteFilter, Scope};
 use nit::store::Store;
 use nit::tui;
@@ -118,6 +119,12 @@ enum Cmd {
     },
     /// Статистика
     Stats,
+    /// Аналитика: PageRank, достоверность, зрелость решений, вопросы без ответа
+    Insights {
+        /// Сколько записей показать в каждом разделе
+        #[arg(short, long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=100))]
+        limit: u16,
+    },
     /// Экспорт в Markdown (по нитям) или JSON
     Export(ExportArgs),
     /// Импортировать заметки из JSON-бэкапа или Markdown-экспорта
@@ -346,6 +353,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Tags => cmd_tags(&store),
         Cmd::Revisit { limit } => cmd_revisit(&mut store, limit as usize),
         Cmd::Stats => cmd_stats(&store),
+        Cmd::Insights { limit } => cmd_insights(&store, limit as usize),
         Cmd::Export(args) => cmd_export(&store, args),
         Cmd::Import { path } => cmd_import(&mut store, &path),
         Cmd::Tui => tui::run(store),
@@ -838,6 +846,78 @@ fn cmd_stats(store: &Store) -> Result<()> {
     Ok(())
 }
 
+fn cmd_insights(store: &Store, limit: usize) -> Result<()> {
+    let now = Utc::now();
+    let data = insights::compute(store, now, limit)?;
+    println!("Нить · инсайты\n");
+    println!(
+        "Заметок:          {} (активных {})",
+        data.notes_total, data.active
+    );
+    println!("Связей:           {}", data.edges);
+
+    println!("\nСамые связные (PageRank):");
+    if data.top.is_empty() {
+        println!("  —");
+    }
+    for item in &data.top {
+        println!(
+            "  #{:<4} {:.4}  {}  {}  {}",
+            item.note.id,
+            item.score,
+            fit_left(item.note.kind.label(), 8),
+            fit_left(item.note.thread.as_deref().unwrap_or("—"), 18),
+            truncate_chars(&collapse_ws(&item.note.body), 54)
+        );
+    }
+
+    println!(
+        "\nВопросы без ответа ({}):",
+        data.unanswered_questions.len()
+    );
+    if data.unanswered_questions.is_empty() {
+        println!("  —");
+    }
+    for note in &data.unanswered_questions {
+        println!(
+            "  #{:<4} {}  {}",
+            note.id,
+            fit_left(note.thread.as_deref().unwrap_or("—"), 18),
+            truncate_chars(&collapse_ws(&note.body), 64)
+        );
+    }
+
+    println!("\nГипотезы и наблюдения (не факты):");
+    if data.non_facts.is_empty() {
+        println!("  —");
+    }
+    for item in &data.non_facts {
+        println!(
+            "  #{:<4} [{}] достоверность {:.2}  {}",
+            item.note.id,
+            item.note.confidence.label(),
+            item.reliability,
+            truncate_chars(&collapse_ws(&item.note.body), 54)
+        );
+    }
+
+    println!("\nЗрелость решений (топ):");
+    if data.mature_decisions.is_empty() {
+        println!("  —");
+    }
+    for item in &data.mature_decisions {
+        println!(
+            "  #{:<4} зрелость {:.2} · достоверность {:.2} · доказательств {:.1}  {}",
+            item.note.id,
+            item.maturity.unwrap_or(0.0),
+            item.reliability,
+            item.evidence,
+            truncate_chars(&collapse_ws(&item.note.body), 46)
+        );
+    }
+    Ok(())
+}
+
 fn cmd_export(store: &Store, args: ExportArgs) -> Result<()> {
     let now = Utc::now();
     match args.format {
@@ -915,6 +995,7 @@ complete -c nit -n "__fish_use_subcommand" -a thread -d "Работа с нит�
 complete -c nit -n "__fish_use_subcommand" -a tags -d "Список тегов"
 complete -c nit -n "__fish_use_subcommand" -a revisit -d "Перечитать забытое"
 complete -c nit -n "__fish_use_subcommand" -a stats -d "Статистика"
+complete -c nit -n "__fish_use_subcommand" -a insights -d "Аналитика и PageRank"
 complete -c nit -n "__fish_use_subcommand" -a export -d "Экспорт"
 complete -c nit -n "__fish_use_subcommand" -a import -d "Импорт"
 complete -c nit -n "__fish_use_subcommand" -a tui -d "Терминальный интерфейс"
@@ -958,7 +1039,7 @@ _nit_completion() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     subcmd="${COMP_WORDS[1]}"
-    local cmds="add list show links search edit tag pin unpin archive restore rm move threads thread tags revisit stats export import tui completions"
+    local cmds="add list show links search edit tag pin unpin archive restore rm move threads thread tags revisit stats insights export import tui completions"
     local global="--db --backup-dir --version --help"
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$cmds $global" -- "$cur") )
@@ -1005,6 +1086,7 @@ _nit() {
         'tags:Список тегов'
         'revisit:Перечитать забытое'
         'stats:Статистика'
+        'insights:Аналитика и PageRank'
         'export:Экспорт'
         'import:Импорт'
         'tui:Терминальный интерфейс'
