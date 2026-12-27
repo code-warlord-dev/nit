@@ -3,6 +3,23 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.7.0] — 2026-12-27 «Уверенность»
+
+### Добавлено
+
+- Поле `confidence` у заметки: `fact` (факт, по умолчанию), `hypothesis` (гипотеза),
+  `observation` (наблюдение). Схема БД v3: миграция v2 → v3 добавляет
+  `notes.confidence TEXT NOT NULL DEFAULT 'fact'`; старые базы открываются, старые
+  заметки получают `fact`, старые JSON-бэкапы без поля читаются через `serde(default)`.
+- CLI: `nit add --confidence fact|hypothesis|observation` (по-русски: факт / гипотеза /
+  наблюдение), фильтр `--confidence` в `nit list` и `nit search`; в `nit show`, списках,
+  TUI (предпросмотр и чтение) и Markdown-экспорте ненулевая уверенность показывается
+  («Уверенность: гипотеза»); JSON-экспорт/импорт и Markdown-импорт сохраняют поле.
+- `Confidence` в модели (`as_str`, `label`, `FromStr`), `NoteFilter::confidence`,
+  `NewNote::confidence`.
+- Тесты: `confidence_parses_and_labels`, `confidence_marks_hypothesis_and_filters`,
+  проверки миграции до v3 и сохранения в JSON/Markdown; всего 79 тестов.
+
 ## [0.6.0] — 2026-12-27 «Markdown-импорт»
 
 ### Добавлено

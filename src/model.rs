@@ -69,6 +69,55 @@ impl FromStr for Kind {
     }
 }
 
+/// Степень уверенности у записи: факт, гипотеза или наблюдение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    #[default]
+    Fact,
+    Hypothesis,
+    Observation,
+}
+
+impl Confidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Confidence::Fact => "fact",
+            Confidence::Hypothesis => "hypothesis",
+            Confidence::Observation => "observation",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Confidence::Fact => "факт",
+            Confidence::Hypothesis => "гипотеза",
+            Confidence::Observation => "наблюдение",
+        }
+    }
+}
+
+impl fmt::Display for Confidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Confidence {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "fact" | "факт" => Ok(Confidence::Fact),
+            "hypothesis" | "гипотеза" => Ok(Confidence::Hypothesis),
+            "observation" | "наблюдение" => Ok(Confidence::Observation),
+            other => Err(format!(
+                "неизвестная уверенность «{other}» (допустимо: fact, hypothesis, observation; факт, гипотеза, наблюдение)"
+            )),
+        }
+    }
+}
+
 /// Заметка, прочитанная из базы.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Note {
@@ -85,6 +134,8 @@ pub struct Note {
     pub updated_at: DateTime<Utc>,
     pub visits: i64,
     pub last_visited_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub confidence: Confidence,
 }
 
 /// Нить — тематическая линия заметок.
@@ -116,6 +167,7 @@ pub struct NewNote {
     pub project: Option<String>,
     pub tags: Vec<String>,
     pub pinned: bool,
+    pub confidence: Confidence,
 }
 
 impl NewNote {
@@ -127,7 +179,13 @@ impl NewNote {
             project: None,
             tags: Vec::new(),
             pinned: false,
+            confidence: Confidence::Fact,
         }
+    }
+
+    pub fn confidence(mut self, confidence: Confidence) -> Self {
+        self.confidence = confidence;
+        self
     }
 
     pub fn thread(mut self, name: impl Into<String>) -> Self {
@@ -174,6 +232,7 @@ pub struct NoteFilter {
     pub tag: Option<String>,
     pub project: Option<String>,
     pub kind: Option<Kind>,
+    pub confidence: Option<Confidence>,
     pub pinned: Option<bool>,
     /// `None` — без ограничения.
     pub limit: Option<usize>,
@@ -382,6 +441,21 @@ mod tests {
             extract_note_links("Кириллица вокруг: мысль [[#5]] — продолжение."),
             vec![5]
         );
+    }
+
+    #[test]
+    fn confidence_parses_and_labels() {
+        assert_eq!("факт".parse::<Confidence>().unwrap(), Confidence::Fact);
+        assert_eq!(
+            "hypothesis".parse::<Confidence>().unwrap(),
+            Confidence::Hypothesis
+        );
+        assert_eq!(
+            "наблюдение".parse::<Confidence>().unwrap(),
+            Confidence::Observation
+        );
+        assert_eq!(Confidence::Hypothesis.label(), "гипотеза");
+        assert!("сомнение".parse::<Confidence>().is_err());
     }
 
     #[test]

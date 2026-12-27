@@ -61,6 +61,9 @@ nit add "Память — это умение возвращаться к важ
 # Решение — сразу закреплённым
 nit add "Хранить всё в SQLite с FTS5." --thread "Память" --kind decision --pin
 
+# Гипотеза — чтобы не выглядела фактом
+nit add "Возможно, память важнее скорости." --confidence гипотеза --thread "Память"
+
 # Вопрос без нити
 nit add "Стоит ли добавить связи между заметками?" --kind question
 
@@ -96,11 +99,11 @@ nit --db nit-from-md.db import nit-export        # или отдельный .md
 
 | Команда | Что делает |
 |---|---|
-| `nit add [TEXT]... [-t NAME] [--tag TAG]... [-p P] [-k KIND] [--pin]` | Добавить заметку (текст из аргументов или stdin). |
-| `nit list [-t NAME] [--tag TAG] [-p P] [-k KIND] [--pinned] [--archived] [-l N]` | Список заметок (по умолчанию 20, `0` — все). |
+| `nit add [TEXT]... [-t NAME] [--tag TAG]... [-p P] [-k KIND] [--confidence C] [--pin]` | Добавить заметку (текст из аргументов или stdin). Уверенность: `fact`/`факт` (по умолчанию), `hypothesis`/`гипотеза`, `observation`/`наблюдение`. |
+| `nit list [-t NAME] [--tag TAG] [-p P] [-k KIND] [--confidence C] [--pinned] [--archived] [-l N]` | Список заметок (по умолчанию 20, `0` — все). |
 | `nit show <ID>` | Показать заметку целиком (отмечает визит); если есть связи — строки «Ссылается на» и «Ссылаются». |
 | `nit links <ID>` | Связи заметки: исходящие `[[#ID]]` (включая висячие «пока нет») и входящие обратные ссылки. |
-| `nit search <QUERY>... [-t] [--tag] [-p] [-k] [--archived] [-l N]` | Полнотекстовый поиск со сниппетами. |
+| `nit search <QUERY>... [-t] [--tag] [-p] [-k] [--confidence C] [--archived] [-l N]` | Полнотекстовый поиск со сниппетами. |
 | `nit edit <ID>` | Редактировать текст в `$VISUAL` / `$EDITOR` (fallback `vi`). |
 | `nit tag <ID> <+tag\|-tag\|tag>...` | Добавить, убрать или заменить теги. |
 | `nit pin <ID>` / `nit unpin <ID>` | Закрепить / открепить. |

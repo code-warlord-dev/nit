@@ -647,6 +647,50 @@ fn import_json_restores_notes_and_skips_duplicates() {
 }
 
 #[test]
+fn confidence_marks_hypothesis_and_filters() {
+    let ctx = Ctx::new();
+    let out = ctx.ok(&["add", "Гипотеза о памяти", "--confidence", "гипотеза"]);
+    assert!(out.contains("уверенность: гипотеза"), "{out}");
+    ctx.ok(&["add", "Твёрдый факт о памяти"]);
+
+    let show = ctx.ok(&["show", "1"]);
+    assert!(show.contains("Уверенность: гипотеза"), "{show}");
+    let show_fact = ctx.ok(&["show", "2"]);
+    assert!(!show_fact.contains("Уверенность:"), "{show_fact}");
+
+    let hypo = ctx.ok(&["list", "--confidence", "гипотеза"]);
+    assert!(hypo.contains("Гипотеза о памяти"), "{hypo}");
+    assert!(!hypo.contains("Твёрдый факт"), "{hypo}");
+    let facts = ctx.ok(&["list", "--confidence", "факт"]);
+    assert!(facts.contains("Твёрдый факт"), "{facts}");
+    assert!(!facts.contains("Гипотеза"), "{facts}");
+    let search = ctx.ok(&["search", "гипотеза", "--confidence", "hypothesis"]);
+    assert!(search.contains("#1"), "{search}");
+    assert!(search.contains("Гипотеза"), "{search}");
+    assert!(!search.contains("#2"), "{search}");
+    assert!(!search.contains("Твёрдый факт"), "{search}");
+
+    let json = ctx.ok(&["export", "--format", "json"]);
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["notes"][0]["confidence"], "hypothesis");
+    assert_eq!(value["notes"][1]["confidence"], "fact");
+
+    let export_dir = ctx.dir.path().join("export-conf");
+    ctx.ok(&["export", "--out", export_dir.to_str().unwrap()]);
+    let md = std::fs::read_to_string(export_dir.join("00-без-нити.md")).unwrap();
+    assert!(md.contains("Уверенность: гипотеза"), "{md}");
+
+    let dst = Ctx::new();
+    dst.ok(&["import", export_dir.to_str().unwrap()]);
+    let restored = dst.ok(&["show", "1"]);
+    assert!(restored.contains("Уверенность: гипотеза"), "{restored}");
+
+    let (code, stderr) = ctx.fail(&["add", "текст", "--confidence", "сомнение"]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("неизвестная уверенность"), "{stderr}");
+}
+
+#[test]
 fn import_markdown_roundtrip_directory_and_file() {
     let src = Ctx::new();
     src.ok(&["thread", "new", "Память", "--summary", "Линия о памяти"]);

@@ -4,7 +4,7 @@ use nit::editor::{self, EditOutcome};
 use nit::error::{NitError, Result};
 use nit::export;
 use nit::format::{collapse_ws, fit_left, format_full, format_short, plural_ru, truncate_chars};
-use nit::model::{Kind, NewNote, Note, NoteFilter, Scope};
+use nit::model::{Confidence, Kind, NewNote, Note, NoteFilter, Scope};
 use nit::store::Store;
 use nit::tui;
 use std::io::{IsTerminal, Read, Write};
@@ -166,6 +166,9 @@ struct AddArgs {
     /// Вид: thought, decision, question, finding (или по-русски)
     #[arg(short, long, value_parser = parse_kind, default_value = "thought")]
     kind: Kind,
+    /// Уверенность: fact, hypothesis, observation (факт, гипотеза, наблюдение)
+    #[arg(long, value_parser = parse_confidence, default_value = "fact")]
+    confidence: Confidence,
     /// Сразу закрепить
     #[arg(long)]
     pin: bool,
@@ -185,6 +188,9 @@ struct ListArgs {
     /// Вид: thought, decision, question, finding
     #[arg(short, long, value_parser = parse_kind)]
     kind: Option<Kind>,
+    /// Уверенность: fact, hypothesis, observation (факт, гипотеза, наблюдение)
+    #[arg(long, value_parser = parse_confidence)]
+    confidence: Option<Confidence>,
     /// Только закреплённые
     #[arg(long)]
     pinned: bool,
@@ -213,6 +219,9 @@ struct SearchArgs {
     /// Вид: thought, decision, question, finding
     #[arg(short, long, value_parser = parse_kind)]
     kind: Option<Kind>,
+    /// Уверенность: fact, hypothesis, observation (факт, гипотеза, наблюдение)
+    #[arg(long, value_parser = parse_confidence)]
+    confidence: Option<Confidence>,
     /// Искать и в архиве
     #[arg(long)]
     archived: bool,
@@ -240,6 +249,10 @@ struct ExportArgs {
 }
 
 fn parse_kind(s: &str) -> std::result::Result<Kind, String> {
+    s.parse()
+}
+
+fn parse_confidence(s: &str) -> std::result::Result<Confidence, String> {
     s.parse()
 }
 
@@ -342,6 +355,7 @@ fn cmd_add(store: &mut Store, args: AddArgs) -> Result<()> {
         project: args.project,
         tags: args.tags,
         pinned: args.pin,
+        confidence: args.confidence,
     };
     let note = store.add_note(&new, now)?;
     let mut parts: Vec<String> = Vec::new();
@@ -360,6 +374,9 @@ fn cmd_add(store: &mut Store, args: AddArgs) -> Result<()> {
     }
     if note.kind != Kind::Thought {
         parts.push(format!("вид: {}", note.kind.label()));
+    }
+    if note.confidence != Confidence::Fact {
+        parts.push(format!("уверенность: {}", note.confidence.label()));
     }
     let suffix = if parts.is_empty() {
         String::new()
@@ -400,6 +417,7 @@ fn cmd_list(store: &Store, args: ListArgs) -> Result<()> {
         tag: args.tag,
         project: args.project,
         kind: args.kind,
+        confidence: args.confidence,
         pinned: if args.pinned { Some(true) } else { None },
         limit: if args.limit == 0 {
             None
@@ -500,6 +518,7 @@ fn cmd_search(store: &Store, args: SearchArgs) -> Result<()> {
         tag: args.tag,
         project: args.project,
         kind: args.kind,
+        confidence: args.confidence,
         pinned: None,
         limit: None,
     };
@@ -906,6 +925,9 @@ fn print_note_list(notes: &[Note], now: &DateTime<Utc>) {
         if let Some(project) = &note.project {
             meta.push(format!("проект: {project}"));
         }
+        if note.confidence != Confidence::Fact {
+            meta.push(format!("уверенность: {}", note.confidence.label()));
+        }
         if !meta.is_empty() {
             println!("      {}", meta.join(" · "));
         }
@@ -938,6 +960,9 @@ fn print_note_full(note: &Note, _now: &DateTime<Utc>) {
     println!("{}", meta.join(" · "));
     if !note.tags.is_empty() {
         println!("Теги: {}", note.tags.join(", "));
+    }
+    if note.confidence != Confidence::Fact {
+        println!("Уверенность: {}", note.confidence.label());
     }
     if note.updated_at > note.created_at {
         println!("Изменена: {}", format_full(&note.updated_at));

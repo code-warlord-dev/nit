@@ -2,7 +2,7 @@
 
 use crate::error::Result;
 use crate::format::{format_full, format_short, parse_full_local, plural_ru};
-use crate::model::{Kind, Note, NoteFilter, Scope, Thread};
+use crate::model::{Confidence, Kind, Note, NoteFilter, Scope, Thread};
 use crate::store::Store;
 use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -320,6 +320,7 @@ fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
     }
     let mut project: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
+    let mut confidence = Confidence::Fact;
     let mut pinned = false;
     if idx < lines.len() && looks_like_meta_line(lines[idx].trim()) {
         for part in lines[idx].trim().split(" · ") {
@@ -332,6 +333,8 @@ fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
                     .map(|t| t.trim().to_string())
                     .filter(|t| !t.is_empty())
                     .collect();
+            } else if let Some(value) = part.strip_prefix("Уверенность: ") {
+                confidence = value.trim().parse().unwrap_or(Confidence::Fact);
             } else if part == "★ закреплено" {
                 pinned = true;
             }
@@ -364,11 +367,15 @@ fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
         updated_at: created_at,
         visits: 0,
         last_visited_at: None,
+        confidence,
     })
 }
 
 fn looks_like_meta_line(line: &str) -> bool {
-    line.starts_with("Проект: ") || line.starts_with("Теги: ") || line == "★ закреплено"
+    line.starts_with("Проект: ")
+        || line.starts_with("Теги: ")
+        || line.starts_with("Уверенность: ")
+        || line == "★ закреплено"
 }
 
 fn render_thread(thread: &Thread, notes: &[&Note], now: &DateTime<Utc>) -> String {
@@ -425,6 +432,9 @@ fn render_note(note: &Note) -> String {
     }
     if !note.tags.is_empty() {
         meta.push(format!("Теги: {}", note.tags.join(", ")));
+    }
+    if note.confidence != Confidence::Fact {
+        meta.push(format!("Уверенность: {}", note.confidence.label()));
     }
     if note.pinned {
         meta.push("★ закреплено".to_string());
@@ -608,7 +618,8 @@ mod tests {
                     .project("Nit")
                     .kind(Kind::Decision)
                     .tags(["память", "агенты"])
-                    .pinned(true),
+                    .pinned(true)
+                    .confidence(Confidence::Hypothesis),
                 at(25, 10),
             )
             .unwrap();
@@ -635,8 +646,11 @@ mod tests {
         assert_eq!(first.thread.as_deref(), Some("Память"));
         assert_eq!(first.project.as_deref(), Some("Nit"));
         assert_eq!(first.tags, vec!["агенты", "память"]);
+        assert_eq!(first.confidence, Confidence::Hypothesis);
         assert!(first.pinned);
         assert_eq!(first.created_at, at(25, 10));
+        let md = fs::read_to_string(out.join("01-память.md")).unwrap();
+        assert!(md.contains("Уверенность: гипотеза"), "{md}");
         let inbox = notes
             .iter()
             .find(|n| n.body == "Заметка в инбоксе.")

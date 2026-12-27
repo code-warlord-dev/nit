@@ -4,8 +4,8 @@ use crate::backup;
 use crate::error::{NitError, Result};
 use crate::format::words_count;
 use crate::model::{
-    Counts, ImportSummary, Kind, LinkRef, NewNote, Note, NoteFilter, RevisitItem, RevisitReason,
-    Scope, SearchHit, Stats, TagCount, Thread, ThreadSummary, clean_name, clean_tag,
+    Confidence, Counts, ImportSummary, Kind, LinkRef, NewNote, Note, NoteFilter, RevisitItem,
+    RevisitReason, Scope, SearchHit, Stats, TagCount, Thread, ThreadSummary, clean_name, clean_tag,
     extract_note_links, normalize_key, query_tokens,
 };
 use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE threads (
@@ -90,10 +90,10 @@ CREATE INDEX idx_note_links_to ON note_links(to_note_id);
 "#;
 
 const NOTE_COLUMNS: &str = "n.id, n.body, n.kind, n.thread_id, th.name, n.project, n.pinned, \
-     n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at";
+     n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at, n.confidence";
 
 const NOTE_SELECT: &str = "SELECT n.id, n.body, n.kind, n.thread_id, th.name, n.project, n.pinned, \
-     n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at \
+     n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at, n.confidence \
      FROM notes n LEFT JOIN threads th ON th.id = n.thread_id";
 
 /// Хранилище заметок.
@@ -191,6 +191,13 @@ impl Store {
             version = 2;
             tx.pragma_update(None, "user_version", version)?;
         }
+        if version < 3 {
+            tx.execute_batch(
+                "ALTER TABLE notes ADD COLUMN confidence TEXT NOT NULL DEFAULT 'fact';",
+            )?;
+            version = 3;
+            tx.pragma_update(None, "user_version", version)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -216,8 +223,8 @@ impl Store {
             None => None,
         };
         tx.execute(
-            "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, created_at, updated_at, confidence) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
             params![
                 thread_id,
                 body,
@@ -226,6 +233,7 @@ impl Store {
                 project_key,
                 new.pinned as i64,
                 ts(now),
+                new.confidence.as_str(),
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -428,8 +436,8 @@ impl Store {
             let last_visited = note.last_visited_at.map(ts);
             tx.execute(
                 "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, archived, \
-                 created_at, updated_at, visits, last_visited_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 created_at, updated_at, visits, last_visited_at, confidence) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     thread_id,
                     body,
@@ -442,6 +450,7 @@ impl Store {
                     ts(note.updated_at),
                     note.visits,
                     last_visited,
+                    note.confidence.as_str(),
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -819,7 +828,7 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
             let note = note_from_row(row)?;
-            let snip: String = row.get(12)?;
+            let snip: String = row.get(13)?;
             Ok((note, snip))
         })?;
         let mut hits = Vec::new();
@@ -895,6 +904,10 @@ impl Store {
         if let Some(kind) = filter.kind {
             sql.push_str(&format!(" AND {alias}.kind = ?"));
             params.push(Value::Text(kind.as_str().to_string()));
+        }
+        if let Some(confidence) = filter.confidence {
+            sql.push_str(&format!(" AND {alias}.confidence = ?"));
+            params.push(Value::Text(confidence.as_str().to_string()));
         }
         if let Some(pinned) = filter.pinned {
             if pinned {
@@ -1101,6 +1114,7 @@ fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
     let created_at = parse_dt(&row.get::<_, String>(8)?)?;
     let updated_at = parse_dt(&row.get::<_, String>(9)?)?;
     let last_visited: Option<String> = row.get(11)?;
+    let confidence_str: String = row.get(12)?;
     Ok(Note {
         id: row.get(0)?,
         body: row.get(1)?,
@@ -1115,6 +1129,9 @@ fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
         updated_at,
         visits: row.get(10)?,
         last_visited_at: last_visited.as_deref().map(parse_dt).transpose()?,
+        confidence: confidence_str
+            .parse::<Confidence>()
+            .unwrap_or(Confidence::Fact),
     })
 }
 
@@ -2078,7 +2095,8 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
+        assert_eq!(store.get_note(1).unwrap().confidence, Confidence::Fact);
         let outgoing = store.outgoing_links(2).unwrap();
         assert_eq!(
             outgoing.iter().map(|link| link.id).collect::<Vec<_>>(),

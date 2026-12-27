@@ -3,7 +3,7 @@
 use crate::editor::{self, EditOutcome};
 use crate::error::Result;
 use crate::format::{collapse_ws, fit_left, format_full, format_short, truncate_chars};
-use crate::model::{Kind, NewNote, Note, NoteFilter, Scope, query_tokens};
+use crate::model::{Confidence, Kind, NewNote, Note, NoteFilter, Scope, query_tokens};
 use crate::store::Store;
 use chrono::Utc;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -597,6 +597,7 @@ impl App {
                     project: None,
                     tags: Vec::new(),
                     pinned: false,
+                    confidence: Confidence::Fact,
                 };
                 match self.store.add_note(&new, Utc::now()) {
                     Ok(note) => {
@@ -1037,6 +1038,9 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
     if !note.tags.is_empty() {
         meta2.push(format!("теги: {}", note.tags.join(", ")));
     }
+    if note.confidence != Confidence::Fact {
+        meta2.push(note.confidence.label().to_string());
+    }
     if note.pinned {
         meta2.push("★ закреплено".into());
     }
@@ -1146,6 +1150,12 @@ fn render_reading(frame: &mut Frame, area: Rect, app: &App, note: &Note, scroll:
     if !note.tags.is_empty() {
         lines.push(Line::styled(
             format!("Теги: {}", note.tags.join(", ")),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+    if note.confidence != Confidence::Fact {
+        lines.push(Line::styled(
+            format!("Уверенность: {}", note.confidence.label()),
             Style::default().add_modifier(Modifier::DIM),
         ));
     }
