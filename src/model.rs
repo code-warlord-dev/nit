@@ -215,6 +215,34 @@ pub struct LinkRef {
     pub note: Option<Note>,
 }
 
+/// Почему заметка попала в очередь «Перечитать».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevisitReason {
+    /// Вопрос, на который ещё не сослались решением или находкой.
+    UnansweredQuestion,
+    /// Заметку ещё ни разу не открывали.
+    NeverVisited,
+    /// Заметку открывали, но давно не возвращались.
+    NotVisitedLong,
+}
+
+impl RevisitReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            RevisitReason::UnansweredQuestion => "вопрос без ответа",
+            RevisitReason::NeverVisited => "ещё не открывали",
+            RevisitReason::NotVisitedLong => "давно не возвращались",
+        }
+    }
+}
+
+/// Элемент очереди «Перечитать»: заметка и причина возврата.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevisitItem {
+    pub note: Note,
+    pub reason: RevisitReason,
+}
+
 /// Тег и число заметок с ним.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagCount {

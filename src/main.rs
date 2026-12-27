@@ -741,21 +741,22 @@ fn cmd_tags(store: &Store) -> Result<()> {
 
 fn cmd_revisit(store: &mut Store, limit: usize) -> Result<()> {
     let now = Utc::now();
-    let notes = store.revisit(limit, now)?;
-    if notes.is_empty() {
+    let items = store.revisit_items(limit, now)?;
+    if items.is_empty() {
         println!("Активных заметок нет — запишите первую: nit add \"…\"");
         return Ok(());
     }
-    let count_text = plural_ru(notes.len() as i64, "заметка", "заметки", "заметок");
+    let count_text = plural_ru(items.len() as i64, "заметка", "заметки", "заметок");
     let mut chars = count_text.chars();
     let heading = match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => count_text,
     };
-    println!("{heading}, к которым вы давно не возвращались:\n");
-    for note in &notes {
+    println!("{heading}, к которым стоит вернуться:\n");
+    for item in &items {
         println!("{}", "─".repeat(56));
-        print_note_full(note, &now);
+        print_note_full(&item.note, &now);
+        println!("Причина возврата: {}", item.reason.label());
         println!();
     }
     println!("Эти заметки отмечены просмотренными.");

@@ -3,6 +3,21 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.4.0] — 2026-12-27 «Возвращение»
+
+### Добавлено
+
+- `nit revisit` теперь объясняет причину возврата для каждой заметки: «вопрос без ответа»
+  (вид `question`, на который ещё не сослались решением или находкой), «ещё не открывали»
+  и «давно не возвращались». В API — `Store::revisit_items` → `RevisitItem` с
+  `RevisitReason`; старый `Store::revisit` сохранён; `question_has_answer` проверяет
+  входящие ссылки из `decision`/`finding` по `note_links`.
+- Markdown-экспорт пишет скрытый манифест `.nit-export.json` со списком созданных файлов
+  и при повторном экспорте удаляет устаревшие файлы прошлого экспорта (например, от старой
+  нити/БД), не трогая чужие файлы в каталоге.
+- Тесты: `revisit_items_explain_reasons`, `revisit_explains_why_to_return`,
+  `markdown_export_removes_stale_files_but_keeps_foreign`; всего 73 теста.
+
 ## [0.3.1] — 2026-12-27 «Тихий обрыв»
 
 ### Исправлено

@@ -109,7 +109,7 @@ nit export --format json --out nit-backup.json
 | `nit thread new <NAME> [--summary S]` | Создать нить. |
 | `nit thread show <NAME\|#ID> [-l N]` | Показать нить и её заметки. |
 | `nit tags` | Список тегов. |
-| `nit revisit [-l N]` | Показать до N заметок, к которым давно не возвращались (по умолчанию 3). |
+| `nit revisit [-l N]` | Показать до N заметок, к которым стоит вернуться (по умолчанию 3), с причиной: «вопрос без ответа», «ещё не открывали» или «давно не возвращались». |
 | `nit stats` | Статистика. |
 | `nit export [-o PATH] [-f md\|json]` | Экспорт в Markdown (каталог) или JSON (файл / stdout). |
 | `nit tui` | Терминальный интерфейс. |

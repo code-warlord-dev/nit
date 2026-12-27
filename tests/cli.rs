@@ -438,6 +438,30 @@ fn revisit_rotates_least_recently_visited() {
 }
 
 #[test]
+fn revisit_explains_why_to_return() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Почему меня зовут Кай?", "--kind", "вопрос"]);
+    ctx.ok(&["add", "Отвеченный вопрос?", "--kind", "вопрос"]);
+    ctx.ok(&["add", "Решение: это ссылка на [[#2]]", "--kind", "решение"]);
+
+    let out = ctx.ok(&["revisit", "--limit", "3"]);
+    assert!(out.contains("к которым стоит вернуться"), "{out}");
+    assert!(out.contains("Причина возврата: вопрос без ответа"), "{out}");
+    assert!(out.contains("Причина возврата: ещё не открывали"), "{out}");
+    // #1 — вопрос без ответа, #2 — отвеченный вопрос (есть ссылка из решения #3).
+    let unanswered_pos = out.find("#1").unwrap();
+    let answer_pos = out.find("Решение: это ссылка на [[#2]]").unwrap();
+    assert!(unanswered_pos < answer_pos, "{out}");
+
+    // После первого визита отвеченный вопрос уже «давно не возвращались».
+    let out2 = ctx.ok(&["revisit", "--limit", "3"]);
+    assert!(
+        out2.contains("Причина возврата: давно не возвращались"),
+        "{out2}"
+    );
+}
+
+#[test]
 fn stats_counts_everything() {
     let ctx = Ctx::new();
     ctx.ok(&[

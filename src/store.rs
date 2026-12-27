@@ -4,8 +4,9 @@ use crate::backup;
 use crate::error::{NitError, Result};
 use crate::format::words_count;
 use crate::model::{
-    Counts, Kind, LinkRef, NewNote, Note, NoteFilter, Scope, SearchHit, Stats, TagCount, Thread,
-    ThreadSummary, clean_name, clean_tag, extract_note_links, normalize_key, query_tokens,
+    Counts, Kind, LinkRef, NewNote, Note, NoteFilter, RevisitItem, RevisitReason, Scope, SearchHit,
+    Stats, TagCount, Thread, ThreadSummary, clean_name, clean_tag, extract_note_links,
+    normalize_key, query_tokens,
 };
 use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
 use rusqlite::types::Value;
@@ -810,14 +811,44 @@ impl Store {
         Ok(notes)
     }
 
-    /// Показать до `limit` самых «забытых» заметок и отметить их визит.
-    pub fn revisit(&mut self, limit: usize, now: DateTime<Utc>) -> Result<Vec<Note>> {
+    /// Подробная очередь «Перечитать»: заметка и причина, почему стоит вернуться.
+    /// Причина вычисляется до отметки визита.
+    pub fn revisit_items(&mut self, limit: usize, now: DateTime<Utc>) -> Result<Vec<RevisitItem>> {
         let candidates = self.revisit_candidates(Some(limit))?;
         let mut out = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            out.push(self.show_note(candidate.id, now)?);
+            let reason =
+                if candidate.kind == Kind::Question && !self.question_has_answer(candidate.id)? {
+                    RevisitReason::UnansweredQuestion
+                } else if candidate.visits == 0 {
+                    RevisitReason::NeverVisited
+                } else {
+                    RevisitReason::NotVisitedLong
+                };
+            let note = self.show_note(candidate.id, now)?;
+            out.push(RevisitItem { note, reason });
         }
         Ok(out)
+    }
+
+    /// Вопрос считается отвеченным, если на него ссылается решение или находка.
+    fn question_has_answer(&self, id: i64) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM note_links l JOIN notes src ON src.id = l.from_note_id \
+             WHERE l.to_note_id = ?1 AND src.kind IN ('decision', 'finding')",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Показать до `limit` самых «забытых» заметок и отметить их визит.
+    pub fn revisit(&mut self, limit: usize, now: DateTime<Utc>) -> Result<Vec<Note>> {
+        Ok(self
+            .revisit_items(limit, now)?
+            .into_iter()
+            .map(|item| item.note)
+            .collect())
     }
 
     // ------------------------------------------------------------------
@@ -1671,6 +1702,55 @@ mod tests {
         );
 
         assert!(store.revisit(0, at(27, 13)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn revisit_items_explain_reasons() {
+        let mut store = Store::open_in_memory().unwrap();
+        let question = store
+            .add_note(
+                &NewNote::new("Почему небо синее?").kind(Kind::Question),
+                at(20, 10),
+            )
+            .unwrap();
+        let answered = store
+            .add_note(
+                &NewNote::new("А этот вопрос отвечен?").kind(Kind::Question),
+                at(21, 10),
+            )
+            .unwrap();
+        let decision = store
+            .add_note(
+                &NewNote::new("Ответ: потому что рассеяние [[#2]]").kind(Kind::Decision),
+                at(22, 10),
+            )
+            .unwrap();
+
+        let items = store.revisit_items(10, at(27, 10)).unwrap();
+        let find = |id: i64| {
+            items
+                .iter()
+                .find(|item| item.note.id == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(find(question.id).reason, RevisitReason::UnansweredQuestion);
+        assert_eq!(find(answered.id).reason, RevisitReason::NeverVisited);
+        assert_eq!(find(decision.id).reason, RevisitReason::NeverVisited);
+
+        // После визита отвеченный вопрос и решение получают причину «давно не возвращались»,
+        // а вопрос без ответа остаётся вопросом без ответа.
+        let items2 = store.revisit_items(10, at(27, 11)).unwrap();
+        let find2 = |id: i64| {
+            items2
+                .iter()
+                .find(|item| item.note.id == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(find2(question.id).reason, RevisitReason::UnansweredQuestion);
+        assert_eq!(find2(answered.id).reason, RevisitReason::NotVisitedLong);
+        assert_eq!(find2(decision.id).reason, RevisitReason::NotVisitedLong);
     }
 
     #[test]

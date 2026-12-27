@@ -9,6 +9,9 @@ use serde::Serialize;
 use std::fs;
 use std::path::Path;
 
+/// Служебный список файлов прошлого Markdown-экспорта (скрытый файл в каталоге экспорта).
+const EXPORT_MANIFEST: &str = ".nit-export.json";
+
 /// Полный JSON-бэкап.
 #[derive(Debug, Serialize)]
 pub struct JsonExport {
@@ -74,6 +77,7 @@ pub fn export_markdown(
     });
 
     fs::create_dir_all(out_dir)?;
+    let previous_files = load_previous_export(out_dir);
     let mut files = Vec::new();
     let mut index = String::new();
     index.push_str("# Нить\n\n");
@@ -137,12 +141,54 @@ pub fn export_markdown(
     fs::write(out_dir.join("README.md"), &index)?;
     files.insert(0, "README.md".to_string());
 
+    // Убираем устаревшие файлы прошлого экспорта (например, от старой нити или БД),
+    // но не трогаем чужие файлы в каталоге — только то, что сами записали в манифест.
+    for old in previous_files {
+        if files.contains(&old) || !is_safe_export_file(&old) {
+            continue;
+        }
+        let path = out_dir.join(&old);
+        if path.is_file() {
+            fs::remove_file(&path)?;
+        }
+    }
+    let manifest = serde_json::json!({ "version": 1, "files": files });
+    let mut manifest_text = serde_json::to_string_pretty(&manifest)?;
+    manifest_text.push('\n');
+    fs::write(out_dir.join(EXPORT_MANIFEST), manifest_text)?;
+
     let active_threads = thread_summaries.iter().filter(|s| s.note_count > 0).count();
     Ok(MarkdownSummary {
         files,
         notes: total_notes,
         threads: active_threads,
     })
+}
+
+fn load_previous_export(out_dir: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(out_dir.join(EXPORT_MANIFEST)) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    value
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Удалять можно только простое имя файла в каталоге экспорта (без путей и скрытых файлов).
+fn is_safe_export_file(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && Path::new(name).file_name().and_then(|part| part.to_str()) == Some(name)
 }
 
 fn render_thread(thread: &Thread, notes: &[&Note], now: &DateTime<Utc>) -> String {
@@ -333,6 +379,40 @@ mod tests {
         assert!(!out.join("00-без-нити.md").exists());
         let thread_md = fs::read_to_string(out.join("01-память.md")).unwrap();
         assert!(thread_md.contains("Заметка в инбоксе."));
+    }
+
+    #[test]
+    fn markdown_export_removes_stale_files_but_keeps_foreign() {
+        let mut store1 = Store::open_in_memory().unwrap();
+        store1
+            .add_note(&NewNote::new("Из старой нити").thread("Память"), at(25, 10))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("export");
+        let first = export_markdown(&store1, &out, at(25, 12)).unwrap();
+        assert_eq!(first.files, vec!["README.md", "01-память.md"]);
+        assert!(out.join("01-память.md").is_file());
+        assert!(out.join(".nit-export.json").is_file());
+
+        // Чужой файл в каталоге экспорта не трогаем.
+        fs::write(out.join("заметки.md"), "чужой файл").unwrap();
+
+        let mut store2 = Store::open_in_memory().unwrap();
+        store2
+            .add_note(&NewNote::new("Из новой нити").thread("Дом"), at(26, 10))
+            .unwrap();
+        let second = export_markdown(&store2, &out, at(26, 12)).unwrap();
+        assert_eq!(second.files, vec!["README.md", "01-дом.md"]);
+        assert!(!out.join("01-память.md").exists());
+        assert!(out.join("01-дом.md").is_file());
+        assert!(out.join("заметки.md").is_file());
+        let manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join(".nit-export.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest["files"],
+            serde_json::json!(["README.md", "01-дом.md"])
+        );
     }
 
     #[test]
