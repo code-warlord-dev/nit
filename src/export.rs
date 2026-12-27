@@ -235,21 +235,43 @@ fn rewrite_links_to_obsidian(body: &str, names: &HashMap<i64, String>) -> String
                     j += 1;
                 }
                 if j > start {
+                    let id_opt = body[start..j].parse::<i64>().ok().filter(|id| *id > 0);
                     let mut k = j;
                     while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                         k += 1;
                     }
+                    let mut relation: Option<String> = None;
+                    if k < bytes.len() && bytes[k] == b'|' {
+                        k += 1;
+                        let rel_start = k;
+                        while k + 1 < bytes.len() && !(bytes[k] == b']' && bytes[k + 1] == b']') {
+                            k += 1;
+                        }
+                        if k + 1 < bytes.len() && bytes[k] == b']' && bytes[k + 1] == b']' {
+                            let rel = body[rel_start..k].trim();
+                            if !rel.is_empty() {
+                                relation = Some(rel.to_string());
+                            }
+                        } else {
+                            i += 1;
+                            continue;
+                        }
+                    }
                     if k + 1 < bytes.len()
                         && bytes[k] == b']'
                         && bytes[k + 1] == b']'
-                        && let Ok(id) = body[start..j].parse::<i64>()
-                        && id > 0
+                        && let Some(id) = id_opt
                     {
                         out.push_str(&body[last..i]);
                         if let Some(name) = names.get(&id) {
-                            out.push_str(&format!("[[{name}|#{}]]", id));
+                            match &relation {
+                                Some(rel) => {
+                                    out.push_str(&format!("[[{name}|#{id} · {rel}]]"));
+                                }
+                                None => out.push_str(&format!("[[{name}|#{id}]]")),
+                            }
                         } else {
-                            out.push_str(&format!("#{} (пока нет)", id));
+                            out.push_str(&format!("#{id} (пока нет)"));
                         }
                         i = k + 2;
                         last = i;
@@ -683,9 +705,16 @@ fn rewrite_obsidian_links_to_nit(body: &str) -> String {
             if j + 1 < bytes.len() && bytes[j] == b']' && bytes[j + 1] == b']' {
                 let inner = &body[i + 2..j];
                 if let Some((_, alias)) = inner.split_once('|') {
-                    if let Some(id) = alias.trim().strip_prefix('#') {
+                    if let Some(rest) = alias.trim().strip_prefix('#') {
+                        let (id, relation) = match rest.split_once(" · ") {
+                            Some((id, rel)) => (id.trim(), Some(rel.trim())),
+                            None => (rest.trim(), None),
+                        };
                         if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
-                            out.push_str(&format!("[[#{id}]]"));
+                            match relation.filter(|rel| !rel.is_empty()) {
+                                Some(rel) => out.push_str(&format!("[[#{id}|{rel}]]")),
+                                None => out.push_str(&format!("[[#{id}]]")),
+                            }
                             i = j + 2;
                             continue;
                         }
@@ -1394,7 +1423,7 @@ mod tests {
             .unwrap();
         store
             .add_note(
-                &NewNote::new("Продолжает [[#1]] и [[#99]]").thread("Память"),
+                &NewNote::new("Продолжает [[#1|подтверждает]] и [[#99]]").thread("Память"),
                 at(26, 10),
             )
             .unwrap();
@@ -1440,7 +1469,10 @@ mod tests {
             .find(|name| name.starts_with("0002-"))
             .unwrap();
         let note2 = fs::read_to_string(out.join("notes").join(note2_name)).unwrap();
-        assert!(note2.contains("[[0001-первая-мысль|#1]]"), "{note2}");
+        assert!(
+            note2.contains("[[0001-первая-мысль|#1 · подтверждает]]"),
+            "{note2}"
+        );
         assert!(note2.contains("#99 (пока нет)"), "{note2}");
 
         let moc = fs::read_to_string(out.join("threads/0001-память.md")).unwrap();
@@ -1482,7 +1514,7 @@ mod tests {
         assert!(p1.pinned);
         assert_eq!(p1.created_at, at(25, 10));
         let p2 = parsed.iter().find(|n| n.id == 2).unwrap();
-        assert_eq!(p2.body, "Продолжает [[#1]] и [[#99]]");
+        assert_eq!(p2.body, "Продолжает [[#1|подтверждает]] и [[#99]]");
 
         // Синхронизация обратно в базу: существующая заметка обновляется, новая — добавляется.
         let mut updated = p1.clone();

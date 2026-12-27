@@ -748,7 +748,8 @@ impl Store {
 
     /// Исходящие ссылки заметки: цели `[[#ID]]` из её текста.
     pub fn outgoing_links(&self, id: i64) -> Result<Vec<LinkRef>> {
-        self.get_note(id)?;
+        let source = self.get_note(id)?;
+        let typed = crate::model::extract_typed_links(&source.body);
         let mut stmt = self.conn.prepare(
             "SELECT to_note_id FROM note_links WHERE from_note_id = ?1 ORDER BY to_note_id ASC",
         )?;
@@ -757,9 +758,14 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut out = Vec::with_capacity(ids.len());
         for target in ids {
+            let relation = typed
+                .iter()
+                .find(|link| link.id == target)
+                .and_then(|link| link.relation.clone());
             out.push(LinkRef {
                 id: target,
                 note: self.get_note_opt(target)?,
+                relation,
             });
         }
         Ok(out)

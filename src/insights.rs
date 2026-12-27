@@ -116,6 +116,18 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
 
     let kind_by_id: HashMap<i64, Kind> = notes.iter().map(|n| (n.id, n.kind)).collect();
     let conf_by_id: HashMap<i64, Confidence> = notes.iter().map(|n| (n.id, n.confidence)).collect();
+    let typed_by_note: HashMap<i64, Vec<(i64, Option<String>)>> = notes
+        .iter()
+        .map(|note| {
+            (
+                note.id,
+                crate::model::extract_typed_links(&note.body)
+                    .into_iter()
+                    .map(|link| (link.id, link.relation))
+                    .collect(),
+            )
+        })
+        .collect();
     let mut evidence_in: HashMap<i64, f64> = HashMap::new();
     let mut outgoing_count: HashMap<i64, f64> = HashMap::new();
     for &(from, to) in &edges {
@@ -128,7 +140,26 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
                 .copied()
                 .map(confidence_weight)
                 .unwrap_or(1.0);
-            *evidence_in.entry(to).or_insert(0.0) += weight;
+            // Отношение «опровергает» уменьшает доказательства, «подтверждает» — плюс.
+            let relation = typed_by_note
+                .get(&from)
+                .and_then(|links| links.iter().find(|(id, _)| *id == to))
+                .and_then(|(_, rel)| rel.as_deref());
+            let sign = match relation {
+                Some(rel) => {
+                    let lower = rel.to_lowercase();
+                    if lower.contains("опроверг")
+                        || lower.contains("contradict")
+                        || lower.contains("не согласен")
+                    {
+                        -1.0
+                    } else {
+                        1.0
+                    }
+                }
+                None => 1.0,
+            };
+            *evidence_in.entry(to).or_insert(0.0) += weight * sign;
         }
     }
 
@@ -412,6 +443,37 @@ mod tests {
         assert!(decision.evidence > 0.0);
         assert!(decision.maturity.unwrap() > 0.5);
         assert!(decision.reliability > 0.6);
+    }
+
+    #[test]
+    fn contradiction_lowers_reliability() {
+        let make_store = |body: &str| {
+            let mut store = Store::open_in_memory().unwrap();
+            store
+                .add_note(
+                    &NewNote::new("Целевая гипотеза").confidence(Confidence::Hypothesis),
+                    at(20, 10),
+                )
+                .unwrap();
+            store
+                .add_note(&NewNote::new(body).kind(Kind::Decision), at(21, 10))
+                .unwrap();
+            store
+        };
+        let support = make_store("Подтверждает [[#1|подтверждает]]");
+        let contradict = make_store("Опровергает [[#1|опровергает]]");
+        let s1 = compute(&support, at(27, 10), 10).unwrap();
+        let s2 = compute(&contradict, at(27, 10), 10).unwrap();
+        let reliability = |ins: &Insights| {
+            ins.non_facts
+                .iter()
+                .find(|item| item.note.id == 1)
+                .unwrap()
+                .reliability
+        };
+        assert!(reliability(&s1) > 0.35);
+        assert!(reliability(&s2) < reliability(&s1));
+        assert!(reliability(&s2) >= 0.0);
     }
 
     #[test]

@@ -977,6 +977,35 @@ fn related_finds_similar_notes() {
 }
 
 #[test]
+fn typed_links_show_relations() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Базовая мысль"]);
+    ctx.ok(&[
+        "add",
+        "Вывод: подтверждает [[#1|подтверждает]]",
+        "--kind",
+        "решение",
+    ]);
+    ctx.ok(&[
+        "add",
+        "Опровержение: [[#1|опровергает]]",
+        "--kind",
+        "находка",
+    ]);
+
+    let show1 = ctx.ok(&["show", "1"]);
+    assert!(show1.contains("#2 [подтверждает]"), "{show1}");
+    assert!(show1.contains("#3 [опровергает]"), "{show1}");
+    let show2 = ctx.ok(&["show", "2"]);
+    assert!(show2.contains("Ссылается на: #1 [подтверждает]"), "{show2}");
+    let links2 = ctx.ok(&["links", "2"]);
+    assert!(links2.contains("отношение: подтверждает"), "{links2}");
+    let links1 = ctx.ok(&["links", "1"]);
+    assert!(links1.contains("подтверждает"), "{links1}");
+    assert!(links1.contains("опровергает"), "{links1}");
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);

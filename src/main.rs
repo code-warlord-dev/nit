@@ -483,11 +483,15 @@ fn cmd_show(store: &mut Store, id: i64) -> Result<()> {
             let parts: Vec<String> = outgoing
                 .iter()
                 .map(|link| {
-                    if link.note.is_some() {
+                    let mut text = if link.note.is_some() {
                         format!("#{}", link.id)
                     } else {
                         format!("#{} (пока нет)", link.id)
+                    };
+                    if let Some(rel) = &link.relation {
+                        text.push_str(&format!(" [{rel}]"));
                     }
+                    text
                 })
                 .collect();
             println!("Ссылается на: {}", parts.join(", "));
@@ -495,7 +499,16 @@ fn cmd_show(store: &mut Store, id: i64) -> Result<()> {
         if !incoming.is_empty() {
             let parts: Vec<String> = incoming
                 .iter()
-                .map(|source| format!("#{}", source.id))
+                .map(|source| {
+                    let relation = nit::model::extract_typed_links(&source.body)
+                        .into_iter()
+                        .find(|link| link.id == id)
+                        .and_then(|link| link.relation);
+                    match relation {
+                        Some(rel) => format!("#{} [{rel}]", source.id),
+                        None => format!("#{}", source.id),
+                    }
+                })
                 .collect();
             println!("Ссылаются: {}", parts.join(", "));
         }
@@ -516,9 +529,16 @@ fn cmd_links(store: &Store, id: i64) -> Result<()> {
     if !outgoing.is_empty() {
         println!("Ссылается на:");
         for link in &outgoing {
+            let suffix = match &link.relation {
+                Some(rel) => format!(" {rel}"),
+                None => String::new(),
+            };
             match &link.note {
                 Some(target) => print_link_line(target, &now),
                 None => println!("  #{:<4} (заметка пока не создана)", link.id),
+            }
+            if !suffix.is_empty() {
+                println!("      отношение:{suffix}");
             }
         }
     }
@@ -526,6 +546,13 @@ fn cmd_links(store: &Store, id: i64) -> Result<()> {
         println!("Ссылаются:");
         for source in &incoming {
             print_link_line(source, &now);
+            if let Some(rel) = nit::model::extract_typed_links(&source.body)
+                .into_iter()
+                .find(|link| link.id == id)
+                .and_then(|link| link.relation)
+            {
+                println!("      отношение: {rel}");
+            }
         }
     }
     Ok(())

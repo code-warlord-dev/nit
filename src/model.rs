@@ -266,12 +266,14 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-/// Исходящая ссылка заметки `[[#ID]]`.
+/// Исходящая ссылка заметки `[[#ID]]` или `[[#ID|отношение]]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinkRef {
     pub id: i64,
     /// `None`, если заметка с таким ID ещё не создана (висячая ссылка).
     pub note: Option<Note>,
+    /// Отношение из `[[#ID|подтверждает]]` (если указано).
+    pub relation: Option<String>,
 }
 
 /// Почему заметка попала в очередь «Перечитать».
@@ -368,13 +370,18 @@ pub fn clean_tag(s: &str) -> crate::error::Result<String> {
     Ok(cleaned)
 }
 
-/// Извлечь из текста заметки ссылки вида `[[#12]]` (допускаются пробелы внутри
-/// скобок: `[[ #12 ]]`). Возвращает ID в порядке появления, без повторов;
-/// ссылки на несуществующие заметки не отбрасываются, самоссылки не исключаются
-/// здесь (это делает хранилище).
-pub fn extract_note_links(body: &str) -> Vec<i64> {
+/// Ссылка с необязательным отношением: `[[#12]]` или `[[#12|подтверждает]]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedLink {
+    pub id: i64,
+    pub relation: Option<String>,
+}
+
+/// Извлечь ссылки вида `[[#12]]` / `[[#12|подтверждает]]` (допускаются пробелы
+/// внутри скобок: `[[ #12 ]]`). ID в порядке появления, без повторов.
+pub fn extract_typed_links(body: &str) -> Vec<TypedLink> {
     let bytes = body.as_bytes();
-    let mut out: Vec<i64> = Vec::new();
+    let mut out: Vec<TypedLink> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
@@ -393,14 +400,34 @@ pub fn extract_note_links(body: &str) -> Vec<i64> {
                     while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                         k += 1;
                     }
-                    if k + 1 < bytes.len() && bytes[k] == b']' && bytes[k + 1] == b']' {
-                        if let Ok(id) = body[start..j].parse::<i64>()
-                            && id > 0
-                            && !out.contains(&id)
-                        {
-                            out.push(id);
+                    let mut relation: Option<String> = None;
+                    let mut end = k;
+                    if k < bytes.len() && bytes[k] == b'|' {
+                        k += 1;
+                        let rel_start = k;
+                        while k + 1 < bytes.len() && !(bytes[k] == b']' && bytes[k + 1] == b']') {
+                            k += 1;
                         }
-                        i = k + 2;
+                        if k + 1 < bytes.len() && bytes[k] == b']' && bytes[k + 1] == b']' {
+                            let rel = body[rel_start..k].trim();
+                            if !rel.is_empty() {
+                                relation = Some(rel.to_string());
+                            }
+                            end = k;
+                        } else {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    if end + 1 < bytes.len()
+                        && bytes[end] == b']'
+                        && bytes[end + 1] == b']'
+                        && let Ok(id) = body[start..j].parse::<i64>()
+                        && id > 0
+                        && !out.iter().any(|link| link.id == id)
+                    {
+                        out.push(TypedLink { id, relation });
+                        i = end + 2;
                         continue;
                     }
                 }
@@ -409,6 +436,17 @@ pub fn extract_note_links(body: &str) -> Vec<i64> {
         i += 1;
     }
     out
+}
+
+/// Извлечь из текста заметки ссылки вида `[[#12]]` (допускаются пробелы внутри
+/// скобок и `|отношение`). Возвращает ID в порядке появления, без повторов;
+/// ссылки на несуществующие заметки не отбрасываются, самоссылки не исключаются
+/// здесь (это делает хранилище).
+pub fn extract_note_links(body: &str) -> Vec<i64> {
+    extract_typed_links(body)
+        .into_iter()
+        .map(|link| link.id)
+        .collect()
 }
 
 /// Разбить поисковый запрос на токены (по не-буквенным символам), в нижнем регистре.
@@ -457,6 +495,28 @@ mod tests {
         );
         assert_eq!(Confidence::Hypothesis.label(), "гипотеза");
         assert!("сомнение".parse::<Confidence>().is_err());
+    }
+
+    #[test]
+    fn extract_typed_links_reads_relations() {
+        assert_eq!(
+            extract_typed_links("См. [[#1|подтверждает]] и [[#2]] и [[ #3 | выросло из ]]"),
+            vec![
+                TypedLink {
+                    id: 1,
+                    relation: Some("подтверждает".to_string())
+                },
+                TypedLink {
+                    id: 2,
+                    relation: None
+                },
+                TypedLink {
+                    id: 3,
+                    relation: Some("выросло из".to_string())
+                },
+            ]
+        );
+        assert_eq!(extract_note_links("[[#1|опровергает]] и [[#1]]"), vec![1]);
     }
 
     #[test]
