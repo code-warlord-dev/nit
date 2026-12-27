@@ -998,6 +998,76 @@ fn render_notes(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn link_style() -> Style {
+    Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::UNDERLINED)
+}
+
+fn code_style() -> Style {
+    Style::default().fg(Color::Yellow)
+}
+
+fn heading_style() -> Style {
+    Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Разбить строку на подсвеченные сегменты: `[[#ID]]`, `# заголовок`, `` `код` ``.
+fn highlight_segments(line: &str) -> Vec<(String, Style)> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) && trimmed.chars().nth(hashes).is_some_and(|c| c == ' ') {
+        return vec![(line.to_string(), heading_style())];
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<(String, Style)> = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0usize;
+    let flush = |buf: &mut String, out: &mut Vec<(String, Style)>| {
+        if !buf.is_empty() {
+            out.push((std::mem::take(buf), Style::default()));
+        }
+    };
+    while i < chars.len() {
+        if chars[i] == '[' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            if let Some(rel) = chars[i + 2..].windows(2).position(|w| w == [']', ']']) {
+                let end = i + 2 + rel + 2;
+                let inner: String = chars[i + 2..end - 2].iter().collect();
+                if inner.trim_start().starts_with('#') {
+                    flush(&mut buf, &mut out);
+                    out.push((chars[i..end].iter().collect(), link_style()));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if chars[i] == '`' {
+            if let Some(rel) = chars[i + 1..].iter().position(|c| *c == '`') {
+                let end = i + 1 + rel + 1;
+                flush(&mut buf, &mut out);
+                out.push((chars[i..end].iter().collect(), code_style()));
+                i = end;
+                continue;
+            }
+        }
+        buf.push(chars[i]);
+        i += 1;
+    }
+    flush(&mut buf, &mut out);
+    out
+}
+
+fn highlight_line(line: &str) -> Line<'static> {
+    Line::from(
+        highlight_segments(line)
+            .into_iter()
+            .map(|(text, style)| Span::styled(text, style))
+            .collect::<Vec<_>>(),
+    )
+}
+
 fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
     let note = app.notes.get(app.note_selected);
     let title = match note {
@@ -1059,7 +1129,7 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
     }
     lines.push(Line::from(""));
     for line in note.body.lines() {
-        lines.push(Line::from(line.to_string()));
+        lines.push(highlight_line(line));
     }
     lines.push(Line::from(""));
     lines.push(Line::styled(
@@ -1173,7 +1243,7 @@ fn render_reading(frame: &mut Frame, area: Rect, app: &App, note: &Note, scroll:
     }
     lines.push(Line::from(""));
     for line in note.body.lines() {
-        lines.push(Line::from(line.to_string()));
+        lines.push(highlight_line(line));
     }
     lines.push(Line::from(""));
     let mut visits = format!("Просмотров: {}", note.visits);
@@ -1351,6 +1421,21 @@ mod tests {
             .unwrap();
         let app = App::new(store);
         (app, a.id, b.id, c.id)
+    }
+
+    #[test]
+    fn highlight_marks_links_code_and_headings() {
+        let segs = highlight_segments("Смотри [[#12]] и `код` тут");
+        let texts: Vec<&str> = segs.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(texts, vec!["Смотри ", "[[#12]]", " и ", "`код`", " тут"]);
+        assert!(segs[1].1.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(segs[3].1.fg, Some(Color::Yellow));
+        let head = highlight_segments("## Заголовок");
+        assert_eq!(head.len(), 1);
+        assert!(head[0].1.add_modifier.contains(Modifier::BOLD));
+        // Не-ссылка в скобках остаётся обычным текстом.
+        let plain = highlight_segments("[[не ссылка]]");
+        assert_eq!(plain.len(), 1);
     }
 
     #[test]

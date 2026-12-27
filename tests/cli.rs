@@ -894,6 +894,23 @@ fn import_obsidian_vault_syncs_edits_and_new_notes() {
 }
 
 #[test]
+fn completions_for_fish_bash_zsh() {
+    let ctx = Ctx::new();
+    let fish = ctx.ok(&["completions", "fish"]);
+    assert!(fish.contains("complete -c nit"));
+    assert!(fish.contains("__fish_use_subcommand"));
+    assert!(fish.contains("-l confidence"));
+    let bash = ctx.ok(&["completions", "bash"]);
+    assert!(bash.contains("_nit_completion"));
+    assert!(bash.contains("complete -F _nit_completion nit"));
+    let zsh = ctx.ok(&["completions", "zsh"]);
+    assert!(zsh.contains("#compdef nit"));
+    assert!(zsh.contains("_describe"));
+    let (code, _) = ctx.fail(&["completions", "powershell"]);
+    assert_eq!(code, Some(2));
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);

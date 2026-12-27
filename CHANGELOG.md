@@ -3,6 +3,19 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.10.0] — 2026-12-27 «Подсветка и дополнения»
+
+### Добавлено
+
+- Подсветка в TUI (предпросмотр и полноэкранное чтение): ссылки `[[#ID]]` — голубые с
+  подчёркиванием, `` `код` `` — жёлтый, заголовки `# …` — голубые жирные; функция
+  `highlight_segments` / `highlight_line`, тест `highlight_marks_links_code_and_headings`.
+- `nit completions <fish|bash|zsh>` — печатает готовый скрипт shell-дополнений со всеми
+  командами, подкомандами, флагами (включая `--confidence`, `--format obsidian`) без
+  новых зависимостей. Для всех пользователей установлено fish-дополнение
+  `~/.config/fish/completions/nit.fish`.
+- Тесты: `completions_for_fish_bash_zsh`; всего 84 теста.
+
 ## [0.9.0] — 2026-12-27 «Синхронизация с Obsidian»
 
 ### Добавлено

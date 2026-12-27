@@ -127,6 +127,12 @@ enum Cmd {
     },
     /// Терминальный интерфейс
     Tui,
+    /// Напечатать скрипт shell-дополнений (fish, bash, zsh)
+    Completions {
+        /// Оболочка
+        #[arg(value_enum)]
+        shell: Shell,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -228,6 +234,13 @@ struct SearchArgs {
     /// Сколько показать (0 — все)
     #[arg(short, long, default_value_t = 20)]
     limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Shell {
+    Fish,
+    Bash,
+    Zsh,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -336,6 +349,10 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Export(args) => cmd_export(&store, args),
         Cmd::Import { path } => cmd_import(&mut store, &path),
         Cmd::Tui => tui::run(store),
+        Cmd::Completions { shell } => {
+            print!("{}", completions_script(shell));
+            Ok(())
+        }
     }
 }
 
@@ -873,6 +890,171 @@ fn cmd_export(store: &Store, args: ExportArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn completions_script(shell: Shell) -> &'static str {
+    match shell {
+        Shell::Fish => {
+            r#"# Дополнения для «Нити» (nit): добавьте в ~/.config/fish/completions/nit.fish
+complete -c nit -f
+complete -c nit -n "__fish_use_subcommand" -a add -d "Записать заметку"
+complete -c nit -n "__fish_use_subcommand" -a list -d "Показать заметки"
+complete -c nit -n "__fish_use_subcommand" -a show -d "Показать заметку целиком"
+complete -c nit -n "__fish_use_subcommand" -a links -d "Связи заметки"
+complete -c nit -n "__fish_use_subcommand" -a search -d "Полнотекстовый поиск"
+complete -c nit -n "__fish_use_subcommand" -a edit -d "Редактировать в \$EDITOR"
+complete -c nit -n "__fish_use_subcommand" -a tag -d "Изменить теги"
+complete -c nit -n "__fish_use_subcommand" -a pin -d "Закрепить"
+complete -c nit -n "__fish_use_subcommand" -a unpin -d "Открепить"
+complete -c nit -n "__fish_use_subcommand" -a archive -d "В архив"
+complete -c nit -n "__fish_use_subcommand" -a restore -d "Из архива"
+complete -c nit -n "__fish_use_subcommand" -a rm -d "Удалить заметку"
+complete -c nit -n "__fish_use_subcommand" -a move -d "Перенести в нить"
+complete -c nit -n "__fish_use_subcommand" -a threads -d "Список нитей"
+complete -c nit -n "__fish_use_subcommand" -a thread -d "Работа с нитью"
+complete -c nit -n "__fish_use_subcommand" -a tags -d "Список тегов"
+complete -c nit -n "__fish_use_subcommand" -a revisit -d "Перечитать забытое"
+complete -c nit -n "__fish_use_subcommand" -a stats -d "Статистика"
+complete -c nit -n "__fish_use_subcommand" -a export -d "Экспорт"
+complete -c nit -n "__fish_use_subcommand" -a import -d "Импорт"
+complete -c nit -n "__fish_use_subcommand" -a tui -d "Терминальный интерфейс"
+complete -c nit -n "__fish_use_subcommand" -a completions -d "Shell-дополнения"
+complete -c nit -n "__fish_seen_subcommand_from thread" -a "new show" -d "Подкоманда нити"
+complete -c nit -n "__fish_seen_subcommand_from add" -s t -l thread -r -d "Нить"
+complete -c nit -n "__fish_seen_subcommand_from add" -l tag -r -d "Тег"
+complete -c nit -n "__fish_seen_subcommand_from add" -s p -l project -r -d "Проект"
+complete -c nit -n "__fish_seen_subcommand_from add" -s k -l kind -a "thought decision question finding мысль решение вопрос находка" -d "Вид"
+complete -c nit -n "__fish_seen_subcommand_from add" -l confidence -a "fact hypothesis observation факт гипотеза наблюдение" -d "Уверенность"
+complete -c nit -n "__fish_seen_subcommand_from add" -l pin -d "Закрепить"
+complete -c nit -n "__fish_seen_subcommand_from list" -s t -l thread -r -d "Нить"
+complete -c nit -n "__fish_seen_subcommand_from list" -l tag -r -d "Тег"
+complete -c nit -n "__fish_seen_subcommand_from list" -s p -l project -r -d "Проект"
+complete -c nit -n "__fish_seen_subcommand_from list" -s k -l kind -a "thought decision question finding мысль решение вопрос находка" -d "Вид"
+complete -c nit -n "__fish_seen_subcommand_from list" -l confidence -a "fact hypothesis observation факт гипотеза наблюдение" -d "Уверенность"
+complete -c nit -n "__fish_seen_subcommand_from list" -l pinned -d "Только закреплённые"
+complete -c nit -n "__fish_seen_subcommand_from list" -l archived -d "Только архивные"
+complete -c nit -n "__fish_seen_subcommand_from list" -s l -l limit -r -d "Сколько показать"
+complete -c nit -n "__fish_seen_subcommand_from search" -s t -l thread -r -d "Нить"
+complete -c nit -n "__fish_seen_subcommand_from search" -l tag -r -d "Тег"
+complete -c nit -n "__fish_seen_subcommand_from search" -s p -l project -r -d "Проект"
+complete -c nit -n "__fish_seen_subcommand_from search" -s k -l kind -a "thought decision question finding мысль решение вопрос находка" -d "Вид"
+complete -c nit -n "__fish_seen_subcommand_from search" -l confidence -a "fact hypothesis observation факт гипотеза наблюдение" -d "Уверенность"
+complete -c nit -n "__fish_seen_subcommand_from search" -l archived -d "Искать и в архиве"
+complete -c nit -n "__fish_seen_subcommand_from search" -s l -l limit -r -d "Сколько показать"
+complete -c nit -n "__fish_seen_subcommand_from export" -s o -l out -r -d "Путь"
+complete -c nit -n "__fish_seen_subcommand_from export" -s f -l format -a "md json obsidian" -d "Формат"
+complete -c nit -n "__fish_seen_subcommand_from import" -a "(__fish_complete_path)" -d "Файл или каталог"
+complete -c nit -n "__fish_seen_subcommand_from completions" -a "fish bash zsh" -d "Оболочка"
+complete -c nit -l db -r -d "Путь к базе"
+complete -c nit -l backup-dir -r -d "Каталог резервных копий"
+complete -c nit -l version -d "Версия"
+complete -c nit -l help -d "Справка"
+"#
+        }
+        Shell::Bash => {
+            r#"# Дополнения для «Нити» (nit): добавьте в ~/.bashrc или /etc/bash_completion.d/nit
+_nit_completion() {
+    local cur prev words subcmd
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    subcmd="${COMP_WORDS[1]}"
+    local cmds="add list show links search edit tag pin unpin archive restore rm move threads thread tags revisit stats export import tui completions"
+    local global="--db --backup-dir --version --help"
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "$cmds $global" -- "$cur") )
+        return 0
+    fi
+    local opts="$global"
+    case "$subcmd" in
+        add) opts="--thread -t --tag --project -p --kind -k --confidence --pin $global" ;;
+        list) opts="--thread -t --tag --project -p --kind -k --confidence --pinned --archived --limit -l $global" ;;
+        search) opts="--thread -t --tag --project -p --kind -k --confidence --archived --limit -l $global" ;;
+        thread) opts="new show $global" ;;
+        export) opts="--out -o --format -f md json obsidian $global" ;;
+        import) COMPREPLY=( $(compgen -f -- "$cur") ); return 0 ;;
+        completions) opts="fish bash zsh $global" ;;
+        *) opts="$global" ;;
+    esac
+    COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+    return 0
+}
+complete -F _nit_completion nit
+"#
+        }
+        Shell::Zsh => {
+            r#"#compdef nit
+# Дополнения для «Нити» (nit): положите в файл _nit в каталог $fpath
+_nit() {
+    local -a commands
+    commands=(
+        'add:Записать заметку'
+        'list:Показать заметки'
+        'show:Показать заметку целиком'
+        'links:Связи заметки'
+        'search:Полнотекстовый поиск'
+        'edit:Редактировать в $EDITOR'
+        'tag:Изменить теги'
+        'pin:Закрепить'
+        'unpin:Открепить'
+        'archive:В архив'
+        'restore:Из архива'
+        'rm:Удалить заметку'
+        'move:Перенести в нить'
+        'threads:Список нитей'
+        'thread:Работа с нитью'
+        'tags:Список тегов'
+        'revisit:Перечитать забытое'
+        'stats:Статистика'
+        'export:Экспорт'
+        'import:Импорт'
+        'tui:Терминальный интерфейс'
+        'completions:Shell-дополнения'
+    )
+    _arguments -C \
+        '--db[Путь к базе]:file:_files' \
+        '--backup-dir[Каталог резервных копий]:dir:_directories' \
+        '--version[Версия]' \
+        '--help[Справка]' \
+        '1: :->command' \
+        '*::arg:->args'
+    case $state in
+        command)
+            _describe 'команда nit' commands
+            ;;
+        args)
+            case $words[1] in
+                add)
+                    _arguments '--thread[Нить]:thread:' '--tag[Тег]:tag:' '--project[Проект]:project:' \
+                        '--kind[Вид]:kind:(thought decision question finding мысль решение вопрос находка)' \
+                        '--confidence[Уверенность]:confidence:(fact hypothesis observation факт гипотеза наблюдение)' \
+                        '--pin[Закрепить]'
+                    ;;
+                list|search)
+                    _arguments '--thread[Нить]:thread:' '--tag[Тег]:tag:' '--project[Проект]:project:' \
+                        '--kind[Вид]:kind:(thought decision question finding мысль решение вопрос находка)' \
+                        '--confidence[Уверенность]:confidence:(fact hypothesis observation факт гипотеза наблюдение)' \
+                        '--archived[В архиве]' '--limit[Сколько]:n:'
+                    ;;
+                export)
+                    _arguments '--out[Путь]:path:_files' '--format[Формат]:format:(md json obsidian)'
+                    ;;
+                import)
+                    _files
+                    ;;
+                completions)
+                    _values 'оболочка' fish bash zsh
+                    ;;
+                thread)
+                    _values 'подкоманда' new show
+                    ;;
+            esac
+            ;;
+    esac
+}
+_nit "$@"
+"#
+        }
+    }
 }
 
 fn cmd_import(store: &mut Store, path: &Path) -> Result<()> {
