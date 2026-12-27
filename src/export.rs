@@ -1,8 +1,8 @@
 //! Экспорт «Нити»: Markdown по нитям и полный JSON-бэкап.
 
 use crate::error::Result;
-use crate::format::{format_full, format_short, plural_ru};
-use crate::model::{Note, NoteFilter, Scope, Thread};
+use crate::format::{format_full, format_short, parse_full_local, plural_ru};
+use crate::model::{Kind, Note, NoteFilter, Scope, Thread};
 use crate::store::Store;
 use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -189,6 +189,186 @@ fn is_safe_export_file(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
         && Path::new(name).file_name().and_then(|part| part.to_str()) == Some(name)
+}
+
+/// Разобрать файл Markdown-экспорта (`NN-slug.md` или `00-без-нити.md`).
+pub fn parse_markdown_file(path: &Path, now: DateTime<Utc>) -> Result<(Vec<Thread>, Vec<Note>)> {
+    let text = fs::read_to_string(path)?;
+    parse_markdown_text(&text, now)
+}
+
+/// Разобрать каталог Markdown-экспорта (все `*.md`, кроме `README.md` и скрытых).
+pub fn parse_markdown_dir(dir: &Path, now: DateTime<Utc>) -> Result<(Vec<Thread>, Vec<Note>)> {
+    let mut paths: Vec<_> = fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                && path.file_name().and_then(|n| n.to_str()) != Some("README.md")
+                && !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+        })
+        .collect();
+    paths.sort();
+    let mut threads = Vec::new();
+    let mut notes = Vec::new();
+    for path in paths {
+        let (mut t, mut n) = parse_markdown_file(&path, now)?;
+        threads.append(&mut t);
+        notes.append(&mut n);
+    }
+    Ok((threads, notes))
+}
+
+/// Разбор одного файла экспорта «Нити»: заголовок нити, описание, заметки `## #ID · вид · дата`.
+pub fn parse_markdown_text(text: &str, now: DateTime<Utc>) -> Result<(Vec<Thread>, Vec<Note>)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut header_name: Option<String> = None;
+    let mut summary_lines: Vec<String> = Vec::new();
+    let mut body_start: Option<usize> = None;
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        if line == "---" {
+            body_start = Some(idx + 1);
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("# ")
+            && header_name.is_none()
+        {
+            header_name = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("> ") {
+            summary_lines.push(rest.trim_end().to_string());
+        }
+    }
+    let Some(body_start) = body_start else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let name = header_name.unwrap_or_else(|| "Без нити".to_string());
+    let is_inbox = name == "Без нити";
+    let summary = summary_lines.join("\n").trim().to_string();
+
+    let mut notes: Vec<Note> = Vec::new();
+    let mut section: Vec<String> = Vec::new();
+    let push_section = |section: &mut Vec<String>, notes: &mut Vec<Note>| {
+        if let Some(mut note) = parse_markdown_note(section, now) {
+            note.thread = if is_inbox { None } else { Some(name.clone()) };
+            notes.push(note);
+        }
+        section.clear();
+    };
+
+    let mut i = body_start;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim_start().starts_with("## #") {
+            push_section(&mut section, &mut notes);
+            section.push(line.to_string());
+        } else if line.trim() == "---" {
+            let next_is_note = lines[i + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim_start().starts_with("## #"))
+                .unwrap_or(true);
+            if next_is_note {
+                push_section(&mut section, &mut notes);
+            } else if !section.is_empty() {
+                section.push(line.to_string());
+            }
+        } else if !section.is_empty() {
+            section.push(line.to_string());
+        }
+        i += 1;
+    }
+    push_section(&mut section, &mut notes);
+
+    let mut threads = Vec::new();
+    if !is_inbox {
+        threads.push(Thread {
+            id: 0,
+            name: name.clone(),
+            summary,
+            created_at: notes.iter().map(|n| n.created_at).min().unwrap_or(now),
+            updated_at: notes.iter().map(|n| n.created_at).max().unwrap_or(now),
+        });
+    }
+    Ok((threads, notes))
+}
+
+fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
+    let header = lines.first()?.trim();
+    let header = header.strip_prefix("## #")?;
+    let mut parts = header.splitn(3, " · ");
+    let _id = parts.next()?.trim();
+    let kind_label = parts.next()?.trim();
+    let date_text = parts.next()?.trim();
+    let kind = match kind_label {
+        "мысль" => Kind::Thought,
+        "решение" => Kind::Decision,
+        "вопрос" => Kind::Question,
+        "находка" => Kind::Finding,
+        _ => return None,
+    };
+    let created_at = parse_full_local(date_text).unwrap_or(now);
+    let mut idx = 1usize;
+    while idx < lines.len() && lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+    let mut project: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut pinned = false;
+    if idx < lines.len() && looks_like_meta_line(lines[idx].trim()) {
+        for part in lines[idx].trim().split(" · ") {
+            let part = part.trim();
+            if let Some(value) = part.strip_prefix("Проект: ") {
+                project = Some(value.trim().to_string());
+            } else if let Some(value) = part.strip_prefix("Теги: ") {
+                tags = value
+                    .split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+            } else if part == "★ закреплено" {
+                pinned = true;
+            }
+        }
+        idx += 1;
+    }
+    while idx < lines.len() && lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+    let body = lines
+        .get(idx..)
+        .unwrap_or(&[])
+        .join("\n")
+        .trim()
+        .to_string();
+    if body.is_empty() {
+        return None;
+    }
+    Some(Note {
+        id: 0,
+        body,
+        kind,
+        thread_id: None,
+        thread: None,
+        project,
+        tags,
+        pinned,
+        archived: false,
+        created_at,
+        updated_at: created_at,
+        visits: 0,
+        last_visited_at: None,
+    })
+}
+
+fn looks_like_meta_line(line: &str) -> bool {
+    line.starts_with("Проект: ") || line.starts_with("Теги: ") || line == "★ закреплено"
 }
 
 fn render_thread(thread: &Thread, notes: &[&Note], now: &DateTime<Utc>) -> String {
@@ -412,6 +592,67 @@ mod tests {
         assert_eq!(
             manifest["files"],
             serde_json::json!(["README.md", "01-дом.md"])
+        );
+    }
+
+    #[test]
+    fn markdown_export_can_be_parsed_back() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .create_thread("Память", "Линия о памяти", at(25, 9))
+            .unwrap();
+        store
+            .add_note(
+                &NewNote::new("Первая мысль [[#2]].")
+                    .thread("Память")
+                    .project("Nit")
+                    .kind(Kind::Decision)
+                    .tags(["память", "агенты"])
+                    .pinned(true),
+                at(25, 10),
+            )
+            .unwrap();
+        store
+            .add_note(&NewNote::new("Вторая мысль.").thread("Память"), at(26, 10))
+            .unwrap();
+        store
+            .add_note(
+                &NewNote::new("Заметка в инбоксе.").kind(Kind::Question),
+                at(27, 10),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("export");
+        export_markdown(&store, &out, at(27, 15)).unwrap();
+
+        let (threads, notes) = parse_markdown_dir(&out, at(27, 16)).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].name, "Память");
+        assert_eq!(threads[0].summary, "Линия о памяти");
+        assert_eq!(notes.len(), 3);
+        let first = notes.iter().find(|n| n.body.starts_with("Первая")).unwrap();
+        assert_eq!(first.kind, Kind::Decision);
+        assert_eq!(first.thread.as_deref(), Some("Память"));
+        assert_eq!(first.project.as_deref(), Some("Nit"));
+        assert_eq!(first.tags, vec!["агенты", "память"]);
+        assert!(first.pinned);
+        assert_eq!(first.created_at, at(25, 10));
+        let inbox = notes
+            .iter()
+            .find(|n| n.body == "Заметка в инбоксе.")
+            .unwrap();
+        assert_eq!(inbox.kind, Kind::Question);
+        assert!(inbox.thread.is_none());
+
+        let mut restored = Store::open_in_memory().unwrap();
+        let summary = restored.import_export(&threads, &notes).unwrap();
+        assert_eq!(summary.notes_added, 3);
+        assert_eq!(summary.threads_added, 1);
+        let listed = restored.list_notes(&NoteFilter::all()).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(
+            restored.get_thread("Память").unwrap().summary,
+            "Линия о памяти"
         );
     }
 

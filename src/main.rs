@@ -120,9 +120,9 @@ enum Cmd {
     Stats,
     /// Экспорт в Markdown (по нитям) или JSON
     Export(ExportArgs),
-    /// Импортировать заметки из JSON-бэкапа (nit export --format json)
+    /// Импортировать заметки из JSON-бэкапа или Markdown-экспорта
     Import {
-        /// Путь к JSON-файлу бэкапа
+        /// JSON-файл бэкапа, Markdown-файл или каталог Markdown-экспорта
         path: PathBuf,
     },
     /// Терминальный интерфейс
@@ -843,17 +843,40 @@ fn cmd_export(store: &Store, args: ExportArgs) -> Result<()> {
 }
 
 fn cmd_import(store: &mut Store, path: &Path) -> Result<()> {
-    let text = std::fs::read_to_string(path)?;
-    let export: export::JsonExport = serde_json::from_str(&text)?;
-    if export.version > 1 {
-        return Err(NitError::Other(format!(
-            "неподдерживаемая версия JSON-бэкапа: {} (поддерживается 1)",
-            export.version
-        )));
+    let now = Utc::now();
+    if path.is_dir() {
+        let (threads, notes) = export::parse_markdown_dir(path, now)?;
+        let summary = store.import_export(&threads, &notes)?;
+        println!(
+            "✓ Импорт Markdown: заметок добавлено {} (пропущено {}), нитей добавлено {}.",
+            summary.notes_added, summary.notes_skipped, summary.threads_added
+        );
+        return Ok(());
     }
-    let summary = store.import_export(&export.threads, &export.notes)?;
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        let text = std::fs::read_to_string(path)?;
+        let export: export::JsonExport = serde_json::from_str(&text)?;
+        if export.version > 1 {
+            return Err(NitError::Other(format!(
+                "неподдерживаемая версия JSON-бэкапа: {} (поддерживается 1)",
+                export.version
+            )));
+        }
+        let summary = store.import_export(&export.threads, &export.notes)?;
+        println!(
+            "✓ Импорт JSON: заметок добавлено {} (пропущено {}), нитей добавлено {}.",
+            summary.notes_added, summary.notes_skipped, summary.threads_added
+        );
+        return Ok(());
+    }
+    let (threads, notes) = export::parse_markdown_file(path, now)?;
+    let summary = store.import_export(&threads, &notes)?;
     println!(
-        "✓ Импорт JSON: заметок добавлено {} (пропущено {}), нитей добавлено {}.",
+        "✓ Импорт Markdown: заметок добавлено {} (пропущено {}), нитей добавлено {}.",
         summary.notes_added, summary.notes_skipped, summary.threads_added
     );
     Ok(())

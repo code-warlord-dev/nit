@@ -1,6 +1,6 @@
 //! Форматирование дат, чисел и текста для человекочитаемого вывода.
 
-use chrono::{DateTime, Datelike, Local, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, LocalResult, TimeZone, Timelike, Utc};
 
 const MONTHS_FULL: [&str; 12] = [
     "января",
@@ -67,6 +67,30 @@ pub fn format_short(dt: &DateTime<Utc>, now: &DateTime<Utc>) -> String {
             local.hour(),
             local.minute()
         )
+    }
+}
+
+/// Обратный разбор `format_full`: «27 декабря 2026, 15:39» (локальное время) → UTC.
+/// Используется при импорте Markdown-экспорта.
+pub fn parse_full_local(text: &str) -> Option<DateTime<Utc>> {
+    let (date_part, time_part) = text.trim().split_once(',')?;
+    let date_parts: Vec<&str> = date_part.split_whitespace().collect();
+    if date_parts.len() != 3 {
+        return None;
+    }
+    let day: u32 = date_parts[0].parse().ok()?;
+    let month = MONTHS_FULL.iter().position(|m| *m == date_parts[1])? as u32 + 1;
+    let year: i32 = date_parts[2].parse().ok()?;
+    let time_parts: Vec<&str> = time_part.trim().split(':').collect();
+    if time_parts.len() != 2 {
+        return None;
+    }
+    let hour: u32 = time_parts[0].parse().ok()?;
+    let minute: u32 = time_parts[1].parse().ok()?;
+    match Local.with_ymd_and_hms(year, month, day, hour, minute, 0) {
+        LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
+        LocalResult::Ambiguous(dt, _) => Some(dt.with_timezone(&Utc)),
+        LocalResult::None => None,
     }
 }
 
@@ -169,5 +193,19 @@ mod tests {
     #[test]
     fn collapse() {
         assert_eq!(collapse_ws("  а   б\nв  "), "а б в");
+    }
+
+    #[test]
+    fn full_date_roundtrip() {
+        let dt = Local
+            .with_ymd_and_hms(2026, 12, 27, 15, 39, 0)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let text = format_full(&dt);
+        assert_eq!(text, "27 декабря 2026, 15:39");
+        assert_eq!(parse_full_local(&text), Some(dt));
+        assert_eq!(parse_full_local("27 декабря 2026"), None);
+        assert_eq!(parse_full_local("27 несуществующего 2026, 15:39"), None);
     }
 }

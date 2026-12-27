@@ -647,6 +647,69 @@ fn import_json_restores_notes_and_skips_duplicates() {
 }
 
 #[test]
+fn import_markdown_roundtrip_directory_and_file() {
+    let src = Ctx::new();
+    src.ok(&["thread", "new", "Память", "--summary", "Линия о памяти"]);
+    src.ok(&[
+        "add",
+        "Первая мысль",
+        "--thread",
+        "Память",
+        "--tag",
+        "память",
+        "--project",
+        "Nit",
+        "--kind",
+        "решение",
+        "--pin",
+    ]);
+    src.ok(&["add", "Продолжает [[#1]]", "--thread", "Память"]);
+    src.ok(&["add", "Вопрос без нити", "--kind", "вопрос"]);
+    let export_dir = src.dir.path().join("md-export");
+    src.ok(&["export", "--out", export_dir.to_str().unwrap()]);
+
+    let dst = Ctx::new();
+    let out = dst.ok(&["import", export_dir.to_str().unwrap()]);
+    assert!(
+        out.contains("Импорт Markdown: заметок добавлено 3 (пропущено 0), нитей добавлено 1"),
+        "{out}"
+    );
+    let list = dst.ok(&["list", "--limit", "0"]);
+    assert!(list.contains("Первая мысль"), "{list}");
+    assert!(list.contains("Вопрос без нити"), "{list}");
+    // Файлы читаются по порядку: сначала `00-без-нити.md` (#1), затем `01-память.md`.
+    let show1 = dst.ok(&["show", "1"]);
+    assert!(show1.contains("Вопрос без нити"), "{show1}");
+    let show2 = dst.ok(&["show", "2"]);
+    assert!(show2.contains("★ закреплено"), "{show2}");
+    assert!(show2.contains("Теги: память"), "{show2}");
+    assert!(show2.contains("Проект: Nit"), "{show2}");
+    assert!(show2.contains("Нить: Память"), "{show2}");
+    let threads = dst.ok(&["threads"]);
+    assert!(threads.contains("Память"), "{threads}");
+    assert!(threads.contains("Линия о памяти"), "{threads}");
+
+    // Повторный импорт каталога идемпотентен.
+    let again = dst.ok(&["import", export_dir.to_str().unwrap()]);
+    assert!(
+        again.contains("заметок добавлено 0 (пропущено 3)"),
+        "{again}"
+    );
+
+    // Можно импортировать и один Markdown-файл.
+    let single = Ctx::new();
+    let file = export_dir.join("00-без-нити.md");
+    let out = single.ok(&["import", file.to_str().unwrap()]);
+    assert!(
+        out.contains("Импорт Markdown: заметок добавлено 1"),
+        "{out}"
+    );
+    let show = single.ok(&["show", "1"]);
+    assert!(show.contains("Вопрос без нити"), "{show}");
+    assert!(show.contains("вид") || show.contains("вопрос"), "{show}");
+}
+
+#[test]
 fn edit_uses_editor_and_handles_cancel() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Старый текст"]);

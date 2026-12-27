@@ -86,6 +86,7 @@ nit tui
 nit export --out nit-export
 nit export --format json --out nit-backup.json
 nit --db nit-restored.db import nit-backup.json
+nit --db nit-from-md.db import nit-export        # или отдельный .md-файл
 ```
 
 ## Команды
@@ -113,7 +114,7 @@ nit --db nit-restored.db import nit-backup.json
 | `nit revisit [-l N]` | Показать до N заметок, к которым стоит вернуться (по умолчанию 3), с причиной: «вопрос без ответа», «ещё не открывали» или «давно не возвращались». |
 | `nit stats` | Статистика. |
 | `nit export [-o PATH] [-f md\|json]` | Экспорт в Markdown (каталог; устаревшие файлы прошлого экспорта удаляются по `.nit-export.json`, чужие не трогаются) или JSON (файл / stdout). |
-| `nit import <FILE>` | Импорт из JSON-бэкапа (`nit export --format json`): нити, заметки, теги, архив, визиты, связи; дубликаты пропускаются. |
+| `nit import <PATH>` | Импорт из JSON-бэкапа (`nit export --format json`) или Markdown-экспорта (каталог или `.md`-файл): нити, заметки, теги, архив, визиты, связи; дубликаты пропускаются. |
 | `nit tui` | Терминальный интерфейс. |
 
 Виды заметок: `thought` (мысль), `decision` (решение), `question` (вопрос), `finding` (находка).

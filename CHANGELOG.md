@@ -3,6 +3,21 @@
 Все значимые изменения проекта «Нить» (`nit`). Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.6.0] — 2026-12-27 «Markdown-импорт»
+
+### Добавлено
+
+- `nit import <PATH>` теперь понимает не только JSON-бэкап, но и Markdown-экспорт:
+  каталог (`README.md` + `NN-slug.md` + `00-без-нити.md`) и отдельный `.md`-файл.
+  Разбираются заголовок нити, описание (`>`), заметки `## #ID · вид · дата` (русская дата
+  `format_full` разбирается обратно в UTC — `format::parse_full_local`), метаданные
+  `Проект`, `Теги`, `★ закреплено`, текст заметки; нить «Без нити» становится инбоксом.
+  Импорт использует тот же `Store::import_export`, поэтому повторный импорт пропускает
+  дубликаты (по тексту, виду, нити и `created_at`).
+- `export::parse_markdown_file` / `parse_markdown_dir` / `parse_markdown_text`.
+- Тесты: `format::tests::full_date_roundtrip`, `markdown_export_can_be_parsed_back`,
+  `import_markdown_roundtrip_directory_and_file`; всего 77 тестов.
+
 ## [0.5.0] — 2026-12-27 «Импорт»
 
 ### Добавлено
