@@ -1,0 +1,680 @@
+//! Интеграционные тесты бинарника `nit`.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
+
+struct Ctx {
+    dir: TempDir,
+}
+
+impl Ctx {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn db(&self) -> PathBuf {
+        self.dir.path().join("nit.db")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nit"));
+        cmd.env_remove("NIT_DB")
+            .env_remove("VISUAL")
+            .env_remove("EDITOR")
+            .env_remove("XDG_DATA_HOME")
+            .arg("--db")
+            .arg(self.db())
+            .args(args);
+        cmd
+    }
+
+    fn output(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.output(args);
+        assert!(
+            out.status.success(),
+            "команда {args:?} завершилась с {:?}\nstdout: {}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn fail(&self, args: &[&str]) -> (Option<i32>, String) {
+        let out = self.output(args);
+        let code = out.status.code();
+        assert!(
+            !out.status.success(),
+            "команда {args:?} неожиданно успешна:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (code, stderr)
+    }
+
+    fn ok_stdin(&self, args: &[&str], input: &str) -> String {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "команда {args:?} со stdin завершилась с {:?}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    path
+}
+
+#[test]
+fn add_list_show_and_visits() {
+    let ctx = Ctx::new();
+    let out = ctx.ok(&[
+        "add",
+        "Память — это умение возвращаться к важному.",
+        "--thread",
+        "Память",
+        "--tag",
+        "память",
+        "--tag",
+        "агенты",
+        "--project",
+        "Nit",
+        "--kind",
+        "решение",
+        "--pin",
+    ]);
+    assert!(out.contains("✓ Заметка #1 записана"), "{out}");
+    assert!(out.contains("новая нить «Память»"), "{out}");
+    assert!(out.contains("теги: агенты, память"), "{out}");
+    assert!(out.contains("проект: Nit"), "{out}");
+    assert!(out.contains("вид: решение"), "{out}");
+
+    // Повторное использование существующей нити (без учёта регистра).
+    let out = ctx.ok(&[
+        "add",
+        "Вторая мысль",
+        "--thread",
+        "память",
+        "--tag",
+        "память",
+    ]);
+    assert!(out.contains("✓ Заметка #2 записана"), "{out}");
+    assert!(out.contains("нить «Память»"), "{out}");
+    assert!(!out.contains("новая нить"), "{out}");
+
+    let list = ctx.ok(&["list"]);
+    assert!(list.contains("#1"), "{list}");
+    assert!(list.contains("★"), "{list}");
+    assert!(list.contains("решение"), "{list}");
+    assert!(list.contains("Память"), "{list}");
+    assert!(list.contains("Память — это умение возвращаться"), "{list}");
+    // Закреплённая заметка идёт первой.
+    let p1 = list.find("#1").unwrap();
+    let p2 = list.find("#2").unwrap();
+    assert!(p1 < p2, "закреплённая заметка должна быть выше:\n{list}");
+
+    // Фильтры списка.
+    let only_thread = ctx.ok(&["list", "--thread", "Память", "--limit", "1"]);
+    assert_eq!(
+        only_thread.matches("Заметка #").count() + only_thread.matches("#1").count(),
+        1
+    );
+    assert!(only_thread.contains("#1"), "{only_thread}");
+    let by_tag = ctx.ok(&["list", "--tag", "агенты"]);
+    assert!(by_tag.contains("#1") && !by_tag.contains("#2"), "{by_tag}");
+    let by_project = ctx.ok(&["list", "--project", "nit"]);
+    assert!(by_project.contains("#1") && !by_project.contains("#2"));
+    let by_kind = ctx.ok(&["list", "--kind", "мысль"]);
+    assert!(by_kind.contains("#2") && !by_kind.contains("#1"));
+    let pinned = ctx.ok(&["list", "--pinned"]);
+    assert!(pinned.contains("#1") && !pinned.contains("#2"));
+
+    // show отмечает визит.
+    let show = ctx.ok(&["show", "1"]);
+    assert!(show.contains("#1 · решение"), "{show}");
+    assert!(show.contains("Нить: Память"), "{show}");
+    assert!(show.contains("Теги: агенты, память"), "{show}");
+    assert!(show.contains("Проект: Nit"), "{show}");
+    assert!(show.contains("★ закреплено"), "{show}");
+    assert!(show.contains("Память — это умение возвращаться к важному."));
+    assert!(show.contains("Просмотров: 1"), "{show}");
+    let show2 = ctx.ok(&["show", "1"]);
+    assert!(show2.contains("Просмотров: 2"), "{show2}");
+}
+
+#[test]
+fn add_from_stdin_and_rejects_empty_note() {
+    let ctx = Ctx::new();
+    let out = ctx.ok_stdin(
+        &["add", "-", "--tag", "stdin"],
+        "Мысль из stdin\nв две строки\n",
+    );
+    assert!(out.contains("✓ Заметка #1 записана"), "{out}");
+    let show = ctx.ok(&["show", "1"]);
+    assert!(show.contains("Мысль из stdin\nв две строки"), "{show}");
+}
+
+#[test]
+fn empty_stdin_is_error() {
+    let ctx = Ctx::new();
+    let mut child = ctx
+        .command(&["add", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"   \n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("пустая заметка"), "{stderr}");
+}
+
+#[test]
+fn search_russian_substring_bm25_and_short_tokens() {
+    let ctx = Ctx::new();
+    ctx.ok(&[
+        "add",
+        "Память — это умение возвращаться к важному.",
+        "--thread",
+        "Память",
+        "--tag",
+        "память",
+    ]);
+    ctx.ok(&[
+        "add",
+        "Решение: хранить всё в SQLite с FTS5.",
+        "--kind",
+        "decision",
+        "--pin",
+    ]);
+    ctx.ok(&[
+        "add",
+        "Находка: триграммы FTS5 ищут по русским подстрокам.",
+        "--thread",
+        "Нити",
+    ]);
+
+    // Регистронезависимый поиск по подстроке.
+    let out = ctx.ok(&["search", "память"]);
+    assert!(out.contains("#1"), "{out}");
+    assert!(out.contains("[Память]"), "{out}");
+    assert!(!out.contains("#2"), "{out}");
+
+    // Поиск по английскому слову.
+    let out = ctx.ok(&["search", "SQLITE"]);
+    assert!(out.contains("#2"), "{out}");
+    assert!(out.contains("[SQLite]"), "{out}");
+
+    // Короткий токен (< 3 символов) — fallback.
+    let out = ctx.ok(&["search", "ум"]);
+    assert!(out.contains("#1"), "{out}");
+    assert!(out.contains("[ум]ение"), "{out}");
+
+    // Несколько слов — И.
+    let out = ctx.ok(&["search", "триграммы", "подстрокам"]);
+    assert!(out.contains("#3"), "{out}");
+    assert!(!out.contains("#1") && !out.contains("#2"), "{out}");
+
+    // Фильтр по нити.
+    let out = ctx.ok(&["search", "FTS5", "--thread", "Нити"]);
+    assert!(out.contains("#3") && !out.contains("#2"), "{out}");
+
+    // Пустой результат — не ошибка.
+    let out = ctx.ok(&["search", "несуществующееслово"]);
+    assert!(out.contains("Ничего не найдено"), "{out}");
+
+    // Архивные скрыты по умолчанию, с --archived — видны.
+    ctx.ok(&["archive", "3"]);
+    let out = ctx.ok(&["search", "триграммы"]);
+    assert!(out.contains("Ничего не найдено"), "{out}");
+    let out = ctx.ok(&["search", "триграммы", "--archived"]);
+    assert!(out.contains("#3"), "{out}");
+}
+
+#[test]
+fn tag_operations() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Заметка с тегами", "--tag", "альфа", "--tag", "бета"]);
+    let out = ctx.ok(&["tag", "1", "+гамма", "-альфа"]);
+    assert!(out.contains("бета, гамма"), "{out}");
+    // Замена всего набора; регистр существующего тега сохраняется.
+    let out = ctx.ok(&["tag", "1", "БЕТА", "#дельта"]);
+    assert!(out.contains("бета, дельта"), "{out}");
+    // Убрать все теги.
+    let out = ctx.ok(&["tag", "1", "-бета", "-дельта"]);
+    assert!(out.contains("нет тегов"), "{out}");
+    // Смешивать нельзя.
+    let (code, stderr) = ctx.fail(&["tag", "1", "+x", "y"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("нельзя смешивать"), "{stderr}");
+
+    let tags = ctx.ok(&["tags"]);
+    assert!(tags.contains("Тегов пока нет"), "{tags}");
+    ctx.ok(&["tag", "1", "+один", "+два"]);
+    let tags = ctx.ok(&["tags"]);
+    assert!(tags.contains("один") && tags.contains("два"), "{tags}");
+}
+
+#[test]
+fn pin_archive_restore_and_lists() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Первая"]);
+    ctx.ok(&["add", "Вторая"]);
+
+    let out = ctx.ok(&["pin", "1"]);
+    assert!(out.contains("★ Заметка #1 закреплена"), "{out}");
+    let out = ctx.ok(&["unpin", "1"]);
+    assert!(out.contains("откреплена"), "{out}");
+
+    let out = ctx.ok(&["archive", "2"]);
+    assert!(out.contains("#2 убрана в архив"), "{out}");
+    let active = ctx.ok(&["list"]);
+    assert!(active.contains("#1") && !active.contains("#2"), "{active}");
+    let archived = ctx.ok(&["list", "--archived"]);
+    assert!(
+        archived.contains("#2") && !archived.contains("#1"),
+        "{archived}"
+    );
+
+    let out = ctx.ok(&["restore", "2"]);
+    assert!(out.contains("#2 возвращена из архива"), "{out}");
+    let active = ctx.ok(&["list"]);
+    assert!(active.contains("#1") && active.contains("#2"), "{active}");
+}
+
+#[test]
+fn move_between_threads_and_inbox() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Без нити"]);
+    let out = ctx.ok(&["move", "1", "Память"]);
+    assert!(out.contains("перенесена в нить «Память»"), "{out}");
+    let show = ctx.ok(&["show", "1"]);
+    assert!(show.contains("Нить: Память"), "{show}");
+
+    let out = ctx.ok(&["move", "1", "--inbox"]);
+    assert!(out.contains("перенесена в инбокс"), "{out}");
+    let show = ctx.ok(&["show", "1"]);
+    assert!(show.contains("Без нити"), "{show}");
+
+    // Несуществующая заметка.
+    let (code, stderr) = ctx.fail(&["move", "99", "Память"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("заметка #99 не найдена"), "{stderr}");
+}
+
+#[test]
+fn rm_requires_force_when_not_a_tty() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Удаляемая заметка"]);
+    let (code, stderr) = ctx.fail(&["rm", "1"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("--force"), "{stderr}");
+    // Заметка на месте.
+    assert!(ctx.ok(&["show", "1"]).contains("Удаляемая заметка"));
+
+    let out = ctx.ok(&["rm", "1", "--force"]);
+    assert!(out.contains("Заметка #1 удалена"), "{out}");
+    let (code, stderr) = ctx.fail(&["show", "1"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("заметка #1 не найдена"), "{stderr}");
+}
+
+#[test]
+fn threads_and_thread_show() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Мысль первая", "--thread", "Память"]);
+    ctx.ok(&["add", "Мысль вторая", "--thread", "Память"]);
+    ctx.ok(&["add", "Мысль про работу", "--thread", "Работа"]);
+
+    let out = ctx.ok(&["thread", "new", "Идеи", "--summary", "Позже подумать"]);
+    assert!(out.contains("✓ Нить #3 «Идеи» создана"), "{out}");
+    assert!(out.contains("Позже подумать"), "{out}");
+
+    // Дубликат (без учёта регистра) — ошибка.
+    let (code, stderr) = ctx.fail(&["thread", "new", "память"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("уже существует"), "{stderr}");
+
+    let list = ctx.ok(&["threads"]);
+    assert!(list.contains("Нити (3)"), "{list}");
+    assert!(list.contains("Память"), "{list}");
+    assert!(list.contains("2 заметки"), "{list}");
+    assert!(list.contains("Работа"), "{list}");
+
+    let show = ctx.ok(&["thread", "show", "память"]);
+    assert!(show.contains("Нить #1 · Память"), "{show}");
+    assert!(show.contains("2 заметки"), "{show}");
+    assert!(
+        show.contains("Мысль первая") && show.contains("Мысль вторая"),
+        "{show}"
+    );
+    assert!(!show.contains("Мысль про работу"), "{show}");
+
+    let show_id = ctx.ok(&["thread", "show", "#1"]);
+    assert!(show_id.contains("Нить #1 · Память"), "{show_id}");
+
+    let show_limit = ctx.ok(&["thread", "show", "Память", "--limit", "1"]);
+    assert_eq!(
+        show_limit
+            .lines()
+            .filter(|line| line.starts_with('#'))
+            .filter(|line| line.contains("мысль"))
+            .count(),
+        1,
+        "{show_limit}"
+    );
+
+    let (code, stderr) = ctx.fail(&["thread", "show", "Нет такой"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("не найдена"), "{stderr}");
+
+    // Пустой список нитей.
+    let empty = Ctx::new();
+    assert!(empty.ok(&["threads"]).contains("Нитей пока нет"));
+}
+
+#[test]
+fn revisit_rotates_least_recently_visited() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Первая"]);
+    ctx.ok(&["add", "Вторая"]);
+    ctx.ok(&["add", "Третья"]);
+
+    let first = ctx.ok(&["revisit", "--limit", "2"]);
+    assert!(first.contains("#1") && first.contains("#2"), "{first}");
+    assert!(!first.contains("#3"), "{first}");
+    assert!(first.contains("2 заметки"), "{first}");
+    // Визит отмечается сразу при показе.
+    assert!(first.contains("Просмотров: 1"), "{first}");
+
+    // #1 и #2 отмечены визитом, теперь очередь #3 и снова #1.
+    let second = ctx.ok(&["revisit", "--limit", "2"]);
+    assert!(second.contains("#3"), "{second}");
+    assert!(second.contains("#1"), "{second}");
+    assert!(!second.contains("#2"), "{second}");
+
+    let out = ctx.ok(&["revisit", "--limit", "5"]);
+    assert!(out.contains("#2"), "{out}");
+    assert!(out.contains("Эти заметки отмечены просмотренными"), "{out}");
+
+    let empty = Ctx::new();
+    assert!(empty.ok(&["revisit"]).contains("Активных заметок нет"));
+}
+
+#[test]
+fn stats_counts_everything() {
+    let ctx = Ctx::new();
+    ctx.ok(&[
+        "add",
+        "Первая мысль про память",
+        "--thread",
+        "Память",
+        "--project",
+        "Nit",
+        "--tag",
+        "память",
+    ]);
+    ctx.ok(&[
+        "add",
+        "Решение про SQLite",
+        "--kind",
+        "решение",
+        "--pin",
+        "--project",
+        "Nit",
+    ]);
+    ctx.ok(&["archive", "1"]);
+
+    let out = ctx.ok(&["stats"]);
+    assert!(out.contains("Заметок:          2"), "{out}");
+    assert!(out.contains("активных 1"), "{out}");
+    assert!(out.contains("в архиве 1"), "{out}");
+    assert!(out.contains("закреплено 1"), "{out}");
+    assert!(out.contains("Нитей:            1"), "{out}");
+    assert!(out.contains("Тегов:            1"), "{out}");
+    assert!(out.contains("Проектов:         1"), "{out}");
+    assert!(out.contains("решение 1"), "{out}");
+    assert!(out.contains("мысль 1"), "{out}");
+    assert!(out.contains("Сегодня:          2"), "{out}");
+    assert!(out.contains("За 7 дней:        2"), "{out}");
+    assert!(!out.contains("Самая старая:     —"), "{out}");
+}
+
+#[test]
+fn export_markdown_and_json() {
+    let ctx = Ctx::new();
+    ctx.ok(&[
+        "add",
+        "Мысль в нити",
+        "--thread",
+        "Память",
+        "--tag",
+        "память",
+        "--project",
+        "Nit",
+    ]);
+    ctx.ok(&["add", "Заметка без нити"]);
+    ctx.ok(&[
+        "add",
+        "Решение в другой нити",
+        "--thread",
+        "Работа",
+        "--kind",
+        "решение",
+    ]);
+    ctx.ok(&["archive", "2"]);
+
+    let out_dir = ctx.dir.path().join("export");
+    let out = ctx.ok(&["export", "--out", out_dir.to_str().unwrap()]);
+    assert!(
+        out.contains("Экспорт Markdown: 2 заметки · 2 нити"),
+        "{out}"
+    );
+    assert!(out_dir.join("README.md").is_file());
+    assert!(out_dir.join("01-память.md").is_file());
+    assert!(out_dir.join("02-работа.md").is_file());
+    // Единственная заметка без нити — в архиве, поэтому файл инбокса не создаётся.
+    assert!(!out_dir.join("00-без-нити.md").exists());
+
+    let index = std::fs::read_to_string(out_dir.join("README.md")).unwrap();
+    assert!(index.contains("# Нить"), "{index}");
+    assert!(!index.contains("Без нити"), "{index}");
+    assert!(
+        index.contains("[Память](01-память.md) — 1 заметка"),
+        "{index}"
+    );
+    assert!(
+        index.contains("[Работа](02-работа.md) — 1 заметка"),
+        "{index}"
+    );
+
+    let memory = std::fs::read_to_string(out_dir.join("01-память.md")).unwrap();
+    assert!(memory.contains("# Память"), "{memory}");
+    assert!(memory.contains("## #1 · мысль"), "{memory}");
+    assert!(memory.contains("Проект: Nit · Теги: память"), "{memory}");
+    assert!(memory.contains("Мысль в нити"), "{memory}");
+
+    // JSON в stdout.
+    let json_text = ctx.ok(&["export", "--format", "json"]);
+    let value: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(value["version"], 1);
+    assert_eq!(value["threads"].as_array().unwrap().len(), 2);
+    assert_eq!(value["notes"].as_array().unwrap().len(), 3);
+    let archived: Vec<_> = value["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["archived"] == true)
+        .collect();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0]["id"], 2);
+
+    // JSON в файл (создаётся недостающий каталог).
+    let json_path = ctx.dir.path().join("backups").join("nit.json");
+    let out = ctx.ok(&[
+        "export",
+        "--format",
+        "json",
+        "--out",
+        json_path.to_str().unwrap(),
+    ]);
+    assert!(out.contains("JSON-бэкап: 3 заметки"), "{out}");
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(written["notes"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn edit_uses_editor_and_handles_cancel() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Старый текст"]);
+
+    // Редактор заменяет текст.
+    let script = write_script(
+        ctx.dir.path(),
+        "edit.sh",
+        "#!/bin/sh\nprintf 'Новый текст\\n' > \"$1\"\n",
+    );
+    let out = ctx
+        .command(&["edit", "1"])
+        .env("EDITOR", &script)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Заметка #1 обновлена"));
+    assert!(ctx.ok(&["show", "1"]).contains("Новый текст"));
+
+    // Ничего не меняет — «Без изменений».
+    let noop = write_script(ctx.dir.path(), "noop.sh", "#!/bin/sh\nexit 0\n");
+    let out = ctx
+        .command(&["edit", "1"])
+        .env("EDITOR", &noop)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Без изменений"));
+
+    // Очищает файл — отмена, текст остаётся прежним.
+    let clear = write_script(ctx.dir.path(), "clear.sh", "#!/bin/sh\n: > \"$1\"\n");
+    let out = ctx
+        .command(&["edit", "1"])
+        .env("EDITOR", &clear)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("изменение отменено"));
+    assert!(ctx.ok(&["show", "1"]).contains("Новый текст"));
+
+    // Редактор падает — ошибка с кодом 1.
+    let bad = write_script(ctx.dir.path(), "bad.sh", "#!/bin/sh\nexit 3\n");
+    let out = ctx
+        .command(&["edit", "1"])
+        .env("EDITOR", &bad)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("редактор завершился с ошибкой"), "{stderr}");
+}
+
+#[test]
+fn errors_and_clap_exit_codes() {
+    let ctx = Ctx::new();
+
+    let (code, stderr) = ctx.fail(&["show", "42"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("ошибка: заметка #42 не найдена"),
+        "{stderr}"
+    );
+
+    let (code, stderr) = ctx.fail(&["add", "текст", "--kind", "фантазия"]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("неизвестный вид"), "{stderr}");
+
+    let (code, _) = ctx.fail(&["list", "--limit", "abc"]);
+    assert_eq!(code, Some(2));
+
+    let (code, _) = ctx.fail(&["move", "1"]);
+    assert_eq!(code, Some(2));
+
+    let (code, _) = ctx.fail(&["move", "1", "Нить", "--inbox"]);
+    assert_eq!(code, Some(2));
+
+    let (code, _) = ctx.fail(&["revisit", "--limit", "0"]);
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn version_help_and_empty_database_behaviour() {
+    let ctx = Ctx::new();
+    let version = ctx.ok(&["--version"]);
+    assert!(version.contains("nit 0.2.0"), "{version}");
+    let help = ctx.ok(&["--help"]);
+    assert!(help.contains("Нить"), "{help}");
+    assert!(help.contains("add") && help.contains("tui"), "{help}");
+
+    let list = ctx.ok(&["list"]);
+    assert!(list.contains("Заметок не найдено"), "{list}");
+    let show = ctx.ok(&["stats"]);
+    assert!(show.contains("Заметок:          0"), "{show}");
+}
+
+#[test]
+fn database_is_created_at_given_path_and_env_var_works() {
+    let ctx = Ctx::new();
+    let db = ctx.dir.path().join("nested").join("dir").join("app.db");
+    let out = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .env("NIT_DB", &db)
+        .env_remove("XDG_DATA_HOME")
+        .args(["add", "Через NIT_DB"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(db.is_file(), "база должна быть создана по NIT_DB");
+    let list = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .env("NIT_DB", &db)
+        .args(["list"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&list.stdout).contains("Через NIT_DB"));
+}
