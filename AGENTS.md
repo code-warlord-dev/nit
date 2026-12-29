@@ -16,15 +16,16 @@ src/
   error.rs    ← NitError, Result
   model.rs    ← Kind, Note, Thread, NewNote, NoteFilter, LinkRef, extract_note_links, normalize_key, query_tokens
   store.rs    ← Store: SQLite-схема, миграции, CRUD, поиск, визиты, статистика
-  backup.rs   ← дневные снимки базы через VACUUM INTO (--backup-dir / NIT_BACKUP_DIR)
+  backup.rs   ← дневные и страховочные снимки базы (VACUUM INTO, fsync, flock; --backup-dir / NIT_BACKUP_DIR)
   format.rs   ← форматирование для человека (даты, плюрализация, обрезка)
-  export.rs   ← Markdown-экспорт по нитям и JSON-бэкап
+  export.rs   ← Markdown-экспорт по нитям, JSON v2 и Obsidian-vault, атомарная запись
   editor.rs   ← запуск $VISUAL/$EDITOR
   tui.rs      ← TUI на ratatui (App, handle_key, render, run)
   main.rs     ← CLI на clap (единственный бинарник)
 tests/
   cli.rs      ← интеграционные тесты бинарника через CARGO_BIN_EXE_nit
-docs/adr/     ← архитектурные решения (0001 SQLite/FTS5, 0002 ratatui, 0003 конкурентность, 0004 бэкапы, 0005 связи)
+docs/adr/     ← архитектурные решения (0001 SQLite/FTS5, 0002 ratatui, 0003 конкурентность, 0004 бэкапы, 0005 связи,
+                0006 uid/restore/Obsidian, 0007 страховочные снимки и атомарная запись)
 ```
 
 ## Правила

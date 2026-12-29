@@ -557,7 +557,7 @@ fn export_markdown_and_json() {
     // JSON в stdout.
     let json_text = ctx.ok(&["export", "--format", "json"]);
     let value: serde_json::Value = serde_json::from_str(&json_text).unwrap();
-    assert_eq!(value["version"], 1);
+    assert_eq!(value["version"], 2);
     assert_eq!(value["threads"].as_array().unwrap().len(), 2);
     assert_eq!(value["notes"].as_array().unwrap().len(), 3);
     let archived: Vec<_> = value["notes"]
@@ -721,14 +721,18 @@ fn import_markdown_roundtrip_directory_and_file() {
     let list = dst.ok(&["list", "--limit", "0"]);
     assert!(list.contains("Первая мысль"), "{list}");
     assert!(list.contains("Вопрос без нити"), "{list}");
-    // Файлы читаются по порядку: сначала `00-без-нити.md` (#1), затем `01-память.md`.
+    // Номера заметок из Markdown-экспорта сохраняются, поэтому связи не рвутся.
     let show1 = dst.ok(&["show", "1"]);
-    assert!(show1.contains("Вопрос без нити"), "{show1}");
+    assert!(show1.contains("Первая мысль"), "{show1}");
+    assert!(show1.contains("★ закреплено"), "{show1}");
+    assert!(show1.contains("Теги: память"), "{show1}");
+    assert!(show1.contains("Проект: Nit"), "{show1}");
+    assert!(show1.contains("Нить: Память"), "{show1}");
     let show2 = dst.ok(&["show", "2"]);
-    assert!(show2.contains("★ закреплено"), "{show2}");
-    assert!(show2.contains("Теги: память"), "{show2}");
-    assert!(show2.contains("Проект: Nit"), "{show2}");
-    assert!(show2.contains("Нить: Память"), "{show2}");
+    assert!(show2.contains("Продолжает [[#1]]"), "{show2}");
+    assert!(show2.contains("Ссылается на: #1"), "{show2}");
+    let show3 = dst.ok(&["show", "3"]);
+    assert!(show3.contains("Вопрос без нити"), "{show3}");
     let threads = dst.ok(&["threads"]);
     assert!(threads.contains("Память"), "{threads}");
     assert!(threads.contains("Линия о памяти"), "{threads}");
@@ -748,7 +752,8 @@ fn import_markdown_roundtrip_directory_and_file() {
         out.contains("Импорт Markdown: заметок добавлено 1"),
         "{out}"
     );
-    let show = single.ok(&["show", "1"]);
+    // Импорт одиночного файла в пустую базу тоже сохраняет номер из экспорта.
+    let show = single.ok(&["show", "3"]);
     assert!(show.contains("Вопрос без нити"), "{show}");
     assert!(show.contains("вид") || show.contains("вопрос"), "{show}");
 }
@@ -872,7 +877,7 @@ fn import_obsidian_vault_syncs_edits_and_new_notes() {
 
     let out = ctx.ok(&["import", vault.to_str().unwrap()]);
     assert!(
-        out.contains("Импорт Obsidian: добавлено заметок 1, обновлено 2"),
+        out.contains("Импорт Obsidian: добавлено заметок 1, обновлено 1"),
         "{out}"
     );
     let show1 = ctx.ok(&["show", "1"]);
@@ -1486,4 +1491,338 @@ fn database_is_created_at_given_path_and_env_var_works() {
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&list.stdout).contains("Через NIT_DB"));
+}
+
+fn edit_via_editor(ctx: &Ctx, id: &str, text: &str) {
+    let escaped = text.replace('\'', "'\\''");
+    let script = write_script(
+        ctx.dir.path(),
+        &format!("edit-{id}.sh"),
+        &format!("#!/bin/sh\nprintf '%s\\n' '{escaped}' > \"$1\"\n"),
+    );
+    let out = ctx
+        .command(&["edit", id])
+        .env("EDITOR", &script)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "edit {id}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn list_dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_backup_dir_warns_but_write_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid — простой системный вызов без указателей.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root игнорирует режим каталога
+    }
+    let ctx = Ctx::new();
+    let backup_dir = ctx.dir.path().join("backups");
+    std::fs::create_dir(&backup_dir).unwrap();
+    let mut perms = std::fs::metadata(&backup_dir).unwrap().permissions();
+    perms.set_mode(0o555);
+    std::fs::set_permissions(&backup_dir, perms).unwrap();
+
+    let out = ctx
+        .command(&["add", "Запись при недоступном бэкапе"])
+        .env("NIT_BACKUP_DIR", &backup_dir)
+        .output()
+        .unwrap();
+    let mut perms = std::fs::metadata(&backup_dir).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&backup_dir, perms).unwrap();
+
+    assert!(out.status.success(), "{:?}", out.status);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("предупреждение: резервная копия не сделана"),
+        "{stderr}"
+    );
+    let list = ctx.ok(&["list"]);
+    assert!(list.contains("Запись при недоступном бэкапе"), "{list}");
+}
+
+#[test]
+fn delete_preserves_incoming_links_and_creates_safety_snapshot() {
+    let ctx = Ctx::new();
+    let backup_dir = ctx.dir.path().join("backups");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    ctx.ok(&["add", "Первая мысль"]);
+    ctx.ok(&["add", "Ссылка на [[#1]]"]);
+
+    let out = ctx
+        .command(&["rm", "1", "--force"])
+        .env("NIT_BACKUP_DIR", &backup_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let names = list_dir_names(&backup_dir);
+    let safety = names
+        .iter()
+        .find(|name| name.starts_with("nit-") && name.contains('T') && name.ends_with(".db"))
+        .cloned()
+        .unwrap_or_else(|| panic!("нет страховочного снимка: {names:?}"));
+    let daily = names
+        .iter()
+        .find(|name| name.starts_with("nit-") && !name.contains('T') && name.ends_with(".db"))
+        .cloned()
+        .unwrap_or_else(|| panic!("нет дневного снимка: {names:?}"));
+    assert_ne!(safety, daily);
+
+    // В страховочном снимке удалённая заметка ещё есть, в дневном — уже нет.
+    let run_on = |db: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nit"))
+            .env_remove("NIT_DB")
+            .env_remove("NIT_BACKUP_DIR")
+            .arg("--db")
+            .arg(db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let safety_show = run_on(&backup_dir.join(&safety), &["show", "1"]);
+    assert!(
+        safety_show.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&safety_show.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&safety_show.stdout).contains("Первая мысль"),
+        "{}",
+        String::from_utf8_lossy(&safety_show.stdout)
+    );
+    let daily_show = run_on(&backup_dir.join(&daily), &["show", "1"]);
+    assert!(
+        !daily_show.status.success(),
+        "дневной снимок должен быть после удаления"
+    );
+
+    // Входящая ссылка сохранилась как висячая.
+    let links = ctx.ok(&["links", "2"]);
+    assert!(links.contains("#1"), "{links}");
+    assert!(links.contains("заметка пока не создана"), "{links}");
+    let show2 = ctx.ok(&["show", "2"]);
+    assert!(show2.contains("Ссылается на: #1 (пока нет)"), "{show2}");
+}
+
+#[test]
+fn json_restore_replaces_db_and_keeps_safety_snapshot() {
+    let ctx = Ctx::new();
+    let backup_dir = ctx.dir.path().join("backups");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    ctx.ok(&["add", "Первая мысль", "--confidence", "гипотеза"]);
+    ctx.ok(&["add", "Ссылка [[#1]]", "--tag", "память"]);
+    ctx.ok(&["confidence", "1", "наблюдение"]);
+    let snapshot = ctx.dir.path().join("backup.json");
+    let exported = ctx.ok(&[
+        "export",
+        "--format",
+        "json",
+        "--out",
+        snapshot.to_str().unwrap(),
+    ]);
+    assert!(exported.contains("JSON-бэкап: 2 заметки"), "{exported}");
+    let original: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&snapshot).unwrap()).unwrap();
+
+    // Меняем базу после бэкапа.
+    edit_via_editor(&ctx, "1", "Изменённая мысль");
+    ctx.ok(&["rm", "2", "--force"]);
+    ctx.ok(&["add", "Лишняя заметка"]);
+
+    let out = ctx
+        .command(&["import", "--restore", snapshot.to_str().unwrap()])
+        .env("NIT_BACKUP_DIR", &backup_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Восстановление JSON: заметок 2"),
+        "{stdout}"
+    );
+
+    // Восстановились точные номера, uid, ссылки и журнал уверенности.
+    let list = ctx.ok(&["list", "--limit", "0"]);
+    assert!(list.contains("#1"), "{list}");
+    assert!(list.contains("#2"), "{list}");
+    assert!(!list.contains("Лишняя заметка"), "{list}");
+    let show1 = ctx.ok(&["show", "1"]);
+    assert!(show1.contains("Первая мысль"), "{show1}");
+    assert!(show1.contains("Уверенность: наблюдение"), "{show1}");
+    let links = ctx.ok(&["links", "2"]);
+    assert!(links.contains("#1"), "{links}");
+    let restored_json = ctx.ok(&["export", "--format", "json"]);
+    let restored: serde_json::Value = serde_json::from_str(&restored_json).unwrap();
+    assert_eq!(restored["notes"][0]["uid"], original["notes"][0]["uid"]);
+    assert_eq!(restored["notes"][1]["uid"], original["notes"][1]["uid"]);
+    assert_eq!(
+        restored["confidence_history"].as_array().unwrap().len(),
+        original["confidence_history"].as_array().unwrap().len()
+    );
+
+    // Перед восстановлением снят страховочный снимок с «Лишней заметкой».
+    let names = list_dir_names(&backup_dir);
+    let safety = names
+        .iter()
+        .find(|name| name.starts_with("nit-") && name.contains('T') && name.ends_with(".db"))
+        .unwrap();
+    let safety_list = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .env_remove("NIT_DB")
+        .env_remove("NIT_BACKUP_DIR")
+        .arg("--db")
+        .arg(backup_dir.join(safety))
+        .args(["list", "--limit", "0"])
+        .output()
+        .unwrap();
+    assert!(safety_list.status.success());
+    assert!(
+        String::from_utf8_lossy(&safety_list.stdout).contains("Лишняя заметка"),
+        "{}",
+        String::from_utf8_lossy(&safety_list.stdout)
+    );
+
+    // --restore принимает только JSON-бэкап.
+    let (code, stderr) = ctx.fail(&["import", "--restore", ctx.dir.path().to_str().unwrap()]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("только из JSON-бэкапа"), "{stderr}");
+}
+
+#[test]
+fn import_v1_json_generates_uids_and_confidence_history() {
+    let ctx = Ctx::new();
+    let v1 = serde_json::json!({
+        "version": 1,
+        "exported_at": "2026-12-27T15:00:00Z",
+        "threads": [{
+            "id": 1,
+            "name": "Память",
+            "summary": "Линия",
+            "created_at": "2026-12-27T09:00:00Z",
+            "updated_at": "2026-12-27T09:00:00Z"
+        }],
+        "notes": [
+            {
+                "id": 1,
+                "body": "Первая мысль",
+                "kind": "thought",
+                "thread_id": 1,
+                "thread": "Память",
+                "project": "Nit",
+                "tags": ["память"],
+                "pinned": false,
+                "archived": false,
+                "created_at": "2026-12-27T10:00:00Z",
+                "updated_at": "2026-12-27T10:00:00Z",
+                "visits": 0,
+                "last_visited_at": null,
+                "confidence": "hypothesis"
+            },
+            {
+                "id": 2,
+                "body": "Ссылка [[#1]]",
+                "kind": "finding",
+                "thread_id": 1,
+                "thread": "Память",
+                "project": null,
+                "tags": [],
+                "pinned": false,
+                "archived": false,
+                "created_at": "2026-12-27T11:00:00Z",
+                "updated_at": "2026-12-27T11:00:00Z",
+                "visits": 0,
+                "last_visited_at": null,
+                "confidence": "fact"
+            }
+        ]
+    });
+    let path = ctx.dir.path().join("v1.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&v1).unwrap()).unwrap();
+    let out = ctx.ok(&["import", path.to_str().unwrap()]);
+    assert!(
+        out.contains("заметок добавлено 2 (пропущено 0), нитей добавлено 1"),
+        "{out}"
+    );
+    let show1 = ctx.ok(&["show", "1"]);
+    assert!(show1.contains("Первая мысль"), "{show1}");
+    assert!(show1.contains("Уверенность: гипотеза"), "{show1}");
+    let links = ctx.ok(&["links", "2"]);
+    assert!(links.contains("#1"), "{links}");
+    let exported = ctx.ok(&["export", "--format", "json"]);
+    let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(value["version"], 2);
+    assert!(!value["notes"][0]["uid"].as_str().unwrap().is_empty());
+    assert!(!value["notes"][1]["uid"].as_str().unwrap().is_empty());
+    assert_eq!(value["confidence_history"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn obsidian_import_reports_conflicts_and_keeps_db_version() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Исходная мысль", "--thread", "Память"]);
+    let vault = ctx.dir.path().join("vault");
+    let out = ctx.ok(&[
+        "export",
+        "--format",
+        "obsidian",
+        "--out",
+        vault.to_str().unwrap(),
+    ]);
+    assert!(out.contains("Экспорт Obsidian: 1 заметка"), "{out}");
+    // Меняем базу после экспорта, vault оставляем старым.
+    edit_via_editor(&ctx, "1", "Правка в базе");
+    let out = ctx.ok(&["import", vault.to_str().unwrap()]);
+    assert!(
+        out.contains("Импорт Obsidian: добавлено заметок 0, обновлено 0, конфликтов 1"),
+        "{out}"
+    );
+    let show = ctx.ok(&["show", "1"]);
+    assert!(show.contains("Правка в базе"), "{show}");
+
+    // Свежий экспорт, затем правим только файл в vault — правка применяется.
+    ctx.ok(&[
+        "export",
+        "--format",
+        "obsidian",
+        "--out",
+        vault.to_str().unwrap(),
+    ]);
+    let note_path = std::fs::read_dir(vault.join("notes"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .next()
+        .unwrap();
+    let text = std::fs::read_to_string(&note_path).unwrap();
+    let edited = text.replace("Правка в базе", "Правка в Obsidian");
+    std::fs::write(&note_path, edited).unwrap();
+    let out = ctx.ok(&["import", vault.to_str().unwrap()]);
+    assert!(
+        out.contains("Импорт Obsidian: добавлено заметок 0, обновлено 1"),
+        "{out}"
+    );
+    assert!(!out.contains("конфликтов"), "{out}");
+    let show = ctx.ok(&["show", "1"]);
+    assert!(show.contains("Правка в Obsidian"), "{show}");
 }

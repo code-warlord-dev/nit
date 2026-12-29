@@ -108,7 +108,7 @@ enum Mode {
     },
     Help,
     Reading {
-        note: Note,
+        note: Box<Note>,
         scroll: u16,
     },
 }
@@ -335,7 +335,7 @@ impl App {
         match self.store.show_note(note.id, Utc::now()) {
             Ok(visited) => {
                 self.mode = Mode::Reading {
-                    note: visited,
+                    note: Box::new(visited),
                     scroll: 0,
                 };
                 self.reload_sidebar();
@@ -721,7 +721,7 @@ impl App {
         }
     }
 
-    fn handle_reading_key(&mut self, key: KeyEvent, note: Note, scroll: u16) {
+    fn handle_reading_key(&mut self, key: KeyEvent, note: Box<Note>, scroll: u16) {
         let new_scroll = match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                 self.mode = Mode::Normal;
@@ -1034,26 +1034,28 @@ fn highlight_segments(line: &str) -> Vec<(String, Style)> {
         }
     };
     while i < chars.len() {
-        if chars[i] == '[' && i + 1 < chars.len() && chars[i + 1] == '[' {
-            if let Some(rel) = chars[i + 2..].windows(2).position(|w| w == [']', ']']) {
-                let end = i + 2 + rel + 2;
-                let inner: String = chars[i + 2..end - 2].iter().collect();
-                if inner.trim_start().starts_with('#') {
-                    flush(&mut buf, &mut out);
-                    out.push((chars[i..end].iter().collect(), link_style()));
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        if chars[i] == '`' {
-            if let Some(rel) = chars[i + 1..].iter().position(|c| *c == '`') {
-                let end = i + 1 + rel + 1;
+        if chars[i] == '['
+            && i + 1 < chars.len()
+            && chars[i + 1] == '['
+            && let Some(rel) = chars[i + 2..].windows(2).position(|w| w == [']', ']'])
+        {
+            let end = i + 2 + rel + 2;
+            let inner: String = chars[i + 2..end - 2].iter().collect();
+            if inner.trim_start().starts_with('#') {
                 flush(&mut buf, &mut out);
-                out.push((chars[i..end].iter().collect(), code_style()));
+                out.push((chars[i..end].iter().collect(), link_style()));
                 i = end;
                 continue;
             }
+        }
+        if chars[i] == '`'
+            && let Some(rel) = chars[i + 1..].iter().position(|c| *c == '`')
+        {
+            let end = i + 1 + rel + 1;
+            flush(&mut buf, &mut out);
+            out.push((chars[i..end].iter().collect(), code_style()));
+            i = end;
+            continue;
         }
         buf.push(chars[i]);
         i += 1;

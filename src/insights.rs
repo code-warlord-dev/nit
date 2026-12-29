@@ -114,6 +114,82 @@ fn pagerank(notes: &[Note], edges: &[(i64, i64)]) -> HashMap<i64, f64> {
     out
 }
 
+/// Входящие доказательства и исходящие ссылки, посчитанные по активным заметкам.
+#[derive(Default)]
+struct Evidence {
+    support_in: HashMap<i64, f64>,
+    contradict_in: HashMap<i64, f64>,
+    outgoing_count: HashMap<i64, f64>,
+}
+
+impl Evidence {
+    fn support(&self, id: i64) -> f64 {
+        self.support_in.get(&id).copied().unwrap_or(0.0)
+    }
+
+    fn contradict(&self, id: i64) -> f64 {
+        self.contradict_in.get(&id).copied().unwrap_or(0.0)
+    }
+
+    /// Чистые доказательства: support − contradict.
+    fn net(&self, id: i64) -> f64 {
+        self.support(id) - self.contradict(id)
+    }
+
+    fn outgoing(&self, id: i64) -> f64 {
+        self.outgoing_count.get(&id).copied().unwrap_or(0.0)
+    }
+}
+
+/// Собрать доказательства по рёбрам графа: учитываются только исходящие
+/// ссылки решений и находок, с весом по уверенности источника; отношения
+/// «опровергает»/«contradict»/«не согласен» уменьшают доказательства.
+fn collect_evidence(notes: &[Note], edges: &[(i64, i64)]) -> Evidence {
+    let kind_by_id: HashMap<i64, Kind> = notes.iter().map(|n| (n.id, n.kind)).collect();
+    let conf_by_id: HashMap<i64, Confidence> = notes.iter().map(|n| (n.id, n.confidence)).collect();
+    let typed_by_note: HashMap<i64, Vec<(i64, Option<String>)>> = notes
+        .iter()
+        .map(|note| {
+            (
+                note.id,
+                crate::model::extract_typed_links(&note.body)
+                    .into_iter()
+                    .map(|link| (link.id, link.relation))
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut stats = Evidence::default();
+    for &(from, to) in edges {
+        *stats.outgoing_count.entry(from).or_insert(0.0) += 1.0;
+        if let Some(kind) = kind_by_id.get(&from)
+            && matches!(kind, Kind::Decision | Kind::Finding)
+        {
+            let weight = conf_by_id
+                .get(&from)
+                .copied()
+                .map(confidence_weight)
+                .unwrap_or(1.0);
+            let relation = typed_by_note
+                .get(&from)
+                .and_then(|links| links.iter().find(|(id, _)| *id == to))
+                .and_then(|(_, rel)| rel.as_deref());
+            let negative = relation.is_some_and(|rel| {
+                let lower = rel.to_lowercase();
+                lower.contains("опроверг")
+                    || lower.contains("contradict")
+                    || lower.contains("не согласен")
+            });
+            if negative {
+                *stats.contradict_in.entry(to).or_insert(0.0) += weight;
+            } else {
+                *stats.support_in.entry(to).or_insert(0.0) += weight;
+            }
+        }
+    }
+    stats
+}
+
 /// Посчитать инсайты по активным заметкам.
 pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insights> {
     let all_notes = store.list_notes(&NoteFilter {
@@ -131,61 +207,7 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
         .into_iter()
         .filter(|(from, to)| active_ids.contains(from) && active_ids.contains(to))
         .collect();
-
-    let kind_by_id: HashMap<i64, Kind> = notes.iter().map(|n| (n.id, n.kind)).collect();
-    let conf_by_id: HashMap<i64, Confidence> = notes.iter().map(|n| (n.id, n.confidence)).collect();
-    let typed_by_note: HashMap<i64, Vec<(i64, Option<String>)>> = notes
-        .iter()
-        .map(|note| {
-            (
-                note.id,
-                crate::model::extract_typed_links(&note.body)
-                    .into_iter()
-                    .map(|link| (link.id, link.relation))
-                    .collect(),
-            )
-        })
-        .collect();
-    let mut support_in: HashMap<i64, f64> = HashMap::new();
-    let mut contradict_in: HashMap<i64, f64> = HashMap::new();
-    let mut outgoing_count: HashMap<i64, f64> = HashMap::new();
-    for &(from, to) in &edges {
-        *outgoing_count.entry(from).or_insert(0.0) += 1.0;
-        if let Some(kind) = kind_by_id.get(&from)
-            && matches!(kind, Kind::Decision | Kind::Finding)
-        {
-            let weight = conf_by_id
-                .get(&from)
-                .copied()
-                .map(confidence_weight)
-                .unwrap_or(1.0);
-            // Отношение «опровергает» уменьшает доказательства, «подтверждает» — плюс.
-            let relation = typed_by_note
-                .get(&from)
-                .and_then(|links| links.iter().find(|(id, _)| *id == to))
-                .and_then(|(_, rel)| rel.as_deref());
-            let negative = match relation {
-                Some(rel) => {
-                    let lower = rel.to_lowercase();
-                    lower.contains("опроверг")
-                        || lower.contains("contradict")
-                        || lower.contains("не согласен")
-                }
-                None => false,
-            };
-            if negative {
-                *contradict_in.entry(to).or_insert(0.0) += weight;
-            } else {
-                *support_in.entry(to).or_insert(0.0) += weight;
-            }
-        }
-    }
-    let mut evidence_in: HashMap<i64, f64> = HashMap::new();
-    for id in support_in.keys().chain(contradict_in.keys()) {
-        let support = support_in.get(id).copied().unwrap_or(0.0);
-        let contradict = contradict_in.get(id).copied().unwrap_or(0.0);
-        evidence_in.insert(*id, support - contradict);
-    }
+    let evidence = collect_evidence(&notes, &edges);
 
     let ranks = pagerank(&notes, &edges);
     let mut top: Vec<RankedNote> = notes
@@ -206,17 +228,17 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
     let scored: Vec<ScoredNote> = notes
         .iter()
         .map(|note| {
-            let evidence = evidence_in.get(&note.id).copied().unwrap_or(0.0);
-            let outgoing = outgoing_count.get(&note.id).copied().unwrap_or(0.0);
+            let net = evidence.net(note.id);
+            let outgoing = evidence.outgoing(note.id);
             let visits = note.visits.max(0) as f64;
             let base = confidence_prior(note.confidence);
             let reliability =
-                1.0 - (1.0 - base) * (-(0.6 * evidence + 0.2 * outgoing + 0.1 * visits)).exp();
+                1.0 - (1.0 - base) * (-(0.6 * net + 0.2 * outgoing + 0.1 * visits)).exp();
             let maturity = if note.kind == Kind::Decision {
                 let age_days = (now - note.created_at).num_days().max(0) as f64;
                 let age_factor = 1.0 - (-age_days / 14.0).exp();
                 let maturity = 0.45 * confidence_weight(note.confidence)
-                    + 0.30 * (1.0 - (-evidence / 2.0).exp())
+                    + 0.30 * (1.0 - (-net / 2.0).exp())
                     + 0.15 * (visits / 5.0).min(1.0)
                     + 0.10 * age_factor;
                 Some(maturity.clamp(0.0, 1.0))
@@ -226,9 +248,9 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
             ScoredNote {
                 note: note.clone(),
                 reliability: reliability.clamp(0.0, 1.0),
-                evidence,
-                support: support_in.get(&note.id).copied().unwrap_or(0.0),
-                contradict: contradict_in.get(&note.id).copied().unwrap_or(0.0),
+                evidence: net,
+                support: evidence.support(note.id),
+                contradict: evidence.contradict(note.id),
                 maturity,
             }
         })
@@ -236,9 +258,7 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
 
     let mut unanswered_questions: Vec<Note> = notes
         .iter()
-        .filter(|note| {
-            note.kind == Kind::Question && evidence_in.get(&note.id).copied().unwrap_or(0.0) <= 0.0
-        })
+        .filter(|note| note.kind == Kind::Question && evidence.net(note.id) <= 0.0)
         .cloned()
         .collect();
     unanswered_questions.sort_by_key(|n| n.created_at);
@@ -341,56 +361,13 @@ pub fn scores(store: &Store, now: DateTime<Utc>) -> Result<HashMap<i64, NoteScor
         .into_iter()
         .filter(|(from, to)| active_ids.contains(from) && active_ids.contains(to))
         .collect();
-    let kind_by_id: HashMap<i64, Kind> = notes.iter().map(|n| (n.id, n.kind)).collect();
-    let conf_by_id: HashMap<i64, Confidence> = notes.iter().map(|n| (n.id, n.confidence)).collect();
-    let typed_by_note: HashMap<i64, Vec<(i64, Option<String>)>> = notes
-        .iter()
-        .map(|note| {
-            (
-                note.id,
-                crate::model::extract_typed_links(&note.body)
-                    .into_iter()
-                    .map(|link| (link.id, link.relation))
-                    .collect(),
-            )
-        })
-        .collect();
-    let mut support_in: HashMap<i64, f64> = HashMap::new();
-    let mut contradict_in: HashMap<i64, f64> = HashMap::new();
-    let mut outgoing_count: HashMap<i64, f64> = HashMap::new();
-    for &(from, to) in &edges {
-        *outgoing_count.entry(from).or_insert(0.0) += 1.0;
-        if let Some(kind) = kind_by_id.get(&from)
-            && matches!(kind, Kind::Decision | Kind::Finding)
-        {
-            let weight = conf_by_id
-                .get(&from)
-                .copied()
-                .map(confidence_weight)
-                .unwrap_or(1.0);
-            let relation = typed_by_note
-                .get(&from)
-                .and_then(|links| links.iter().find(|(id, _)| *id == to))
-                .and_then(|(_, rel)| rel.as_deref());
-            let negative = relation.is_some_and(|rel| {
-                let lower = rel.to_lowercase();
-                lower.contains("опроверг")
-                    || lower.contains("contradict")
-                    || lower.contains("не согласен")
-            });
-            if negative {
-                *contradict_in.entry(to).or_insert(0.0) += weight;
-            } else {
-                *support_in.entry(to).or_insert(0.0) += weight;
-            }
-        }
-    }
+    let evidence_stats = collect_evidence(&notes, &edges);
     let mut out = HashMap::new();
     for note in &notes {
-        let support = support_in.get(&note.id).copied().unwrap_or(0.0);
-        let contradict = contradict_in.get(&note.id).copied().unwrap_or(0.0);
+        let support = evidence_stats.support(note.id);
+        let contradict = evidence_stats.contradict(note.id);
         let evidence = support - contradict;
-        let outgoing = outgoing_count.get(&note.id).copied().unwrap_or(0.0);
+        let outgoing = evidence_stats.outgoing(note.id);
         let visits = note.visits.max(0) as f64;
         let base = confidence_prior(note.confidence);
         let reliability =
@@ -447,15 +424,7 @@ pub fn smart_revisit(store: &Store, now: DateTime<Utc>) -> Result<Vec<SmartRevis
         .collect();
     let ranks = pagerank(&notes, &edges);
     let max_rank = ranks.values().copied().fold(0.0_f64, f64::max);
-    let kind_by_id: HashMap<i64, Kind> = notes.iter().map(|n| (n.id, n.kind)).collect();
-    let mut evidence_in: HashMap<i64, f64> = HashMap::new();
-    for &(from, to) in &edges {
-        if let Some(kind) = kind_by_id.get(&from)
-            && matches!(kind, Kind::Decision | Kind::Finding)
-        {
-            *evidence_in.entry(to).or_insert(0.0) += 1.0;
-        }
-    }
+    let evidence = collect_evidence(&notes, &edges);
     let mut out: Vec<SmartRevisit> = notes
         .iter()
         .map(|note| {
@@ -467,8 +436,7 @@ pub fn smart_revisit(store: &Store, now: DateTime<Utc>) -> Result<Vec<SmartRevis
             } else {
                 0.0
             };
-            let unfinished = note.kind == Kind::Question
-                && evidence_in.get(&note.id).copied().unwrap_or(0.0) <= 0.0;
+            let unfinished = note.kind == Kind::Question && evidence.net(note.id) <= 0.0;
             let score = (stale_days + 0.01)
                 * (1.0 + 0.5 * centrality_norm)
                 * (1.0 + if unfinished { 0.5 } else { 0.0 });
@@ -732,6 +700,31 @@ mod tests {
         assert!(order[0].unfinished);
         assert!(order[0].score > order[1].score);
         assert!(!order[1].unfinished);
+    }
+
+    #[test]
+    fn contradiction_leaves_question_unfinished_in_smart_revisit() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_note(
+                &NewNote::new("Гипотеза верна?").kind(Kind::Question),
+                at(20, 10),
+            )
+            .unwrap();
+        store
+            .add_note(
+                &NewNote::new("Находка опровергает [[#1|опровергает]]")
+                    .kind(Kind::Finding)
+                    .confidence(Confidence::Fact),
+                at(21, 10),
+            )
+            .unwrap();
+        let items = smart_revisit(&store, at(27, 10)).unwrap();
+        let question = items.iter().find(|item| item.note.id == 1).unwrap();
+        assert!(question.unfinished);
+        // Противоречие не считается ответом: в insights вопрос тоже без ответа.
+        let ins = compute(&store, at(27, 10), 10).unwrap();
+        assert!(ins.unanswered_questions.iter().any(|n| n.id == 1));
     }
 
     #[test]

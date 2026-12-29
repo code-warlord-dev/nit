@@ -146,10 +146,13 @@ enum Cmd {
     },
     /// Экспорт в Markdown (по нитям) или JSON
     Export(ExportArgs),
-    /// Импортировать заметки из JSON-бэкапа или Markdown-экспорта
+    /// Импортировать заметки из JSON-бэкапа, Markdown- или Obsidian-экспорта
     Import {
-        /// JSON-файл бэкапа, Markdown-файл или каталог Markdown-экспорта
+        /// JSON-файл бэкапа, Markdown-файл или каталог Markdown/Obsidian-экспорта
         path: PathBuf,
+        /// Полностью заменить базу содержимым JSON-бэкапа (восстановление)
+        #[arg(long)]
+        restore: bool,
     },
     /// Терминальный интерфейс
     Tui,
@@ -311,15 +314,10 @@ fn reset_sigpipe() {
     // Rust по умолчанию игнорирует SIGPIPE, и `nit list | head` падает с panic
     // при записи в закрытый канал. Возвращаем обычное поведение Unix CLI:
     // процесс завершается по SIGPIPE без сообщения об ошибке.
-    unsafe extern "C" {
-        fn signal(sig: i32, handler: usize) -> usize;
-    }
-    const SIGPIPE: i32 = 13;
-    const SIG_DFL: usize = 0;
-    // SAFETY: signal(SIGPIPE, SIG_DFL) — стандартный вызов POSIX с константным
-    // обработчиком; возвращаемое значение не используется.
+    // SAFETY: libc::signal(SIGPIPE, SIG_DFL) — стандартный POSIX-вызов с
+    // константным обработчиком; возвращаемое значение не используется.
     unsafe {
-        signal(SIGPIPE, SIG_DFL);
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 }
 
@@ -403,7 +401,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Stats => cmd_stats(&store),
         Cmd::Insights { limit } => cmd_insights(&store, limit as usize),
         Cmd::Export(args) => cmd_export(&store, args),
-        Cmd::Import { path } => cmd_import(&mut store, &path),
+        Cmd::Import { path, restore } => cmd_import(&mut store, &path, restore),
         Cmd::Tui => tui::run(store),
         Cmd::Completions { shell } => {
             print!("{}", completions_script(shell));
@@ -723,10 +721,10 @@ fn cmd_tag(store: &mut Store, id: i64, ops: &[String]) -> Result<()> {
                 if !rest.trim().is_empty() {
                     add.push(rest.trim().to_string());
                 }
-            } else if let Some(rest) = op.strip_prefix('-') {
-                if !rest.trim().is_empty() {
-                    remove.push(rest.trim().to_string());
-                }
+            } else if let Some(rest) = op.strip_prefix('-')
+                && !rest.trim().is_empty()
+            {
+                remove.push(rest.trim().to_string());
             }
         }
         if !remove.is_empty() {
@@ -1122,12 +1120,7 @@ fn cmd_export(store: &Store, args: ExportArgs) -> Result<()> {
                 let count = data.notes.len() as i64;
                 let mut text = serde_json::to_string_pretty(&data)?;
                 text.push('\n');
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&path, text)?;
+                export::write_file_atomic(&path, text.as_bytes())?;
                 println!(
                     "✓ JSON-бэкап: {} → {}",
                     plural_ru(count, "заметка", "заметки", "заметок"),
@@ -1329,14 +1322,48 @@ _nit "$@"
     }
 }
 
-fn cmd_import(store: &mut Store, path: &Path) -> Result<()> {
+fn cmd_import(store: &mut Store, path: &Path, restore: bool) -> Result<()> {
     let now = Utc::now();
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    if restore {
+        if path.is_dir() || !is_json {
+            return Err(NitError::Other(
+                "восстановление (--restore) возможно только из JSON-бэкапа".into(),
+            ));
+        }
+        let text = std::fs::read_to_string(path)?;
+        let export: export::JsonExport = serde_json::from_str(&text)?;
+        if export.version == 0 || export.version > export::JSON_VERSION {
+            return Err(NitError::Other(format!(
+                "неподдерживаемая версия JSON-бэкапа: {} (поддерживается 1..={})",
+                export.version,
+                export::JSON_VERSION
+            )));
+        }
+        let summary =
+            store.restore_export(&export.threads, &export.notes, &export.confidence_history)?;
+        println!(
+            "✓ Восстановление JSON: заметок {}, нитей {}, записей журнала уверенности {}.",
+            summary.notes_added,
+            summary.threads_added,
+            export.confidence_history.len()
+        );
+        return Ok(());
+    }
     if path.is_dir() && path.join(".obsidian").is_dir() {
         let notes = export::parse_obsidian_vault(path, now)?;
         let summary = store.import_obsidian_notes(&notes)?;
+        let conflicts = if summary.notes_conflicts > 0 {
+            format!(", конфликтов {}", summary.notes_conflicts)
+        } else {
+            String::new()
+        };
         println!(
-            "✓ Импорт Obsidian: добавлено заметок {}, обновлено {}.",
-            summary.notes_added, summary.notes_updated
+            "✓ Импорт Obsidian: добавлено заметок {}, обновлено {}{}.",
+            summary.notes_added, summary.notes_updated, conflicts
         );
         return Ok(());
     }
@@ -1349,20 +1376,21 @@ fn cmd_import(store: &mut Store, path: &Path) -> Result<()> {
         );
         return Ok(());
     }
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-    {
+    if is_json {
         let text = std::fs::read_to_string(path)?;
         let export: export::JsonExport = serde_json::from_str(&text)?;
-        if export.version > 1 {
+        if export.version == 0 || export.version > export::JSON_VERSION {
             return Err(NitError::Other(format!(
-                "неподдерживаемая версия JSON-бэкапа: {} (поддерживается 1)",
-                export.version
+                "неподдерживаемая версия JSON-бэкапа: {} (поддерживается 1..={})",
+                export.version,
+                export::JSON_VERSION
             )));
         }
-        let summary = store.import_export(&export.threads, &export.notes)?;
+        let summary = store.import_export_with_history(
+            &export.threads,
+            &export.notes,
+            &export.confidence_history,
+        )?;
         println!(
             "✓ Импорт JSON: заметок добавлено {} (пропущено {}), нитей добавлено {}.",
             summary.notes_added, summary.notes_skipped, summary.threads_added

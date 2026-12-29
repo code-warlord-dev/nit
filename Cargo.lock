@@ -860,14 +860,16 @@ dependencies = [
 
 [[package]]
 name = "nit"
-version = "0.20.2"
+version = "0.21.0"
 dependencies = [
  "chrono",
  "clap",
+ "libc",
  "ratatui",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.24",
 ]

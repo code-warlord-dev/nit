@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::str::FromStr;
 
@@ -122,6 +123,9 @@ impl FromStr for Confidence {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     pub id: i64,
+    /// Постоянный идентификатор заметки (не зависит от числового номера в базе).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uid: String,
     pub body: String,
     pub kind: Kind,
     pub thread_id: Option<i64>,
@@ -145,6 +149,41 @@ pub struct Note {
     /// О чём вообще (тема, предмет).
     #[serde(default)]
     pub about: Option<String>,
+    /// Хеш состояния заметки в момент экспорта (только для чтения из Obsidian frontmatter).
+    #[serde(skip)]
+    pub exported_hash: Option<String>,
+}
+
+impl Note {
+    /// Стабильный SHA-256 хеш содержимого заметки для обнаружения двусторонних
+    /// изменений при синхронизации с Obsidian. Исключает числовой `id`, `uid`,
+    /// `updated_at` (Obsidian не обновляет его при правке текста),
+    /// `last_visited_at` и производные показатели.
+    pub fn content_hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        let mut field = |value: &str| {
+            hasher.update((value.len() as u64).to_be_bytes());
+            hasher.update(value.as_bytes());
+        };
+        // `uid` намеренно не входит в хеш содержимого: он служит для поиска
+        // той же заметки, а не для обнаружения правок, и старые vault без
+        // uid должны сравниваться с базой корректно.
+        field(&self.body);
+        field(self.kind.as_str());
+        field(self.confidence.as_str());
+        field(self.thread.as_deref().unwrap_or(""));
+        field(self.project.as_deref().unwrap_or(""));
+        field(self.context.as_deref().unwrap_or(""));
+        field(self.why.as_deref().unwrap_or(""));
+        field(self.about.as_deref().unwrap_or(""));
+        let mut tags = self.tags.clone();
+        tags.sort();
+        field(&tags.join("\u{0}"));
+        field(if self.pinned { "1" } else { "0" });
+        field(if self.archived { "1" } else { "0" });
+        field(&self.created_at.to_rfc3339());
+        format!("{:x}", hasher.finalize())
+    }
 }
 
 /// Нить — тематическая линия заметок.
@@ -341,6 +380,8 @@ pub struct ImportSummary {
     pub notes_added: usize,
     pub notes_skipped: usize,
     pub notes_updated: usize,
+    /// Заметки, пропущенные из-за конфликта версий (например, устаревший Obsidian-vault).
+    pub notes_conflicts: usize,
 }
 
 /// Тег и число заметок с ним.

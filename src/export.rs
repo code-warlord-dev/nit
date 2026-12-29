@@ -3,15 +3,20 @@
 use crate::error::Result;
 use crate::format::{format_full, format_short, parse_full_local, plural_ru};
 use crate::model::{Confidence, Kind, Note, NoteFilter, Scope, Thread};
-use crate::store::Store;
+use crate::store::{ConfidenceChange, Store};
 use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 /// Служебный список файлов прошлого Markdown-экспорта (скрытый файл в каталоге экспорта).
 const EXPORT_MANIFEST: &str = ".nit-export.json";
+
+/// Текущая версия формата JSON-бэкапа.
+/// 1 — без uid и журнала уверенности; 2 — uid заметок и `confidence_history`.
+pub const JSON_VERSION: u32 = 2;
 
 /// Полный JSON-бэкап.
 #[derive(Debug, Serialize, Deserialize)]
@@ -20,6 +25,28 @@ pub struct JsonExport {
     pub exported_at: DateTime<Utc>,
     pub threads: Vec<Thread>,
     pub notes: Vec<Note>,
+    #[serde(default)]
+    pub confidence_history: Vec<ConfidenceChange>,
+}
+
+/// Атомарно записать файл: временный файл в том же каталоге, fsync и rename.
+pub fn write_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(content)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 /// Что получилось после Markdown-экспорта.
@@ -52,11 +79,13 @@ pub fn build_json_export(store: &Store, now: DateTime<Utc>) -> Result<JsonExport
         ..Default::default()
     })?;
     notes.sort_by_key(|n| n.id);
+    let confidence_history = store.confidence_history()?;
     Ok(JsonExport {
-        version: 1,
+        version: JSON_VERSION,
         exported_at: now,
         threads,
         notes,
+        confidence_history,
     })
 }
 
@@ -103,7 +132,7 @@ pub fn export_markdown(
     let inbox_path = out_dir.join("00-без-нити.md");
     if !inbox_notes.is_empty() {
         let content = render_inbox(&inbox_notes, &now);
-        fs::write(&inbox_path, content)?;
+        write_file_atomic(&inbox_path, content.as_bytes())?;
         files.push("00-без-нити.md".to_string());
         index.push_str(&format!(
             "- [Без нити](00-без-нити.md) — {}\n",
@@ -122,7 +151,7 @@ pub fn export_markdown(
             .filter(|n| n.thread_id == Some(thread.id))
             .collect();
         let content = render_thread(thread, &thread_notes, &now);
-        fs::write(out_dir.join(&file_name), content)?;
+        write_file_atomic(&out_dir.join(&file_name), content.as_bytes())?;
         files.push(file_name.clone());
         let suffix = if summary.archived_count > 0 {
             format!(
@@ -148,7 +177,7 @@ pub fn export_markdown(
     index.push_str(
         "\n---\n\n_Сформировано командой `nit export` · Нить — личная память, которая переживает сессию._\n",
     );
-    fs::write(out_dir.join("README.md"), &index)?;
+    write_file_atomic(&out_dir.join("README.md"), index.as_bytes())?;
     files.insert(0, "README.md".to_string());
 
     // Убираем устаревшие файлы прошлого экспорта (например, от старой нити или БД),
@@ -165,7 +194,7 @@ pub fn export_markdown(
     let manifest = serde_json::json!({ "version": 1, "files": files });
     let mut manifest_text = serde_json::to_string_pretty(&manifest)?;
     manifest_text.push('\n');
-    fs::write(out_dir.join(EXPORT_MANIFEST), manifest_text)?;
+    write_file_atomic(&out_dir.join(EXPORT_MANIFEST), manifest_text.as_bytes())?;
 
     let active_threads = thread_summaries.iter().filter(|s| s.note_count > 0).count();
     Ok(MarkdownSummary {
@@ -257,14 +286,26 @@ fn remove_stale_obsidian_note_files(
     Ok(())
 }
 
-/// Удаляет MOC «Без нити», если в базе больше нет заметок без нити.
-fn remove_stale_inbox_moc(threads_dir: &Path) -> Result<()> {
-    let path = threads_dir.join("без-нити.md");
-    if !path.is_file() {
-        return Ok(());
-    }
-    if let Ok(content) = fs::read_to_string(&path) {
-        if content.starts_with("---\ntype: inbox\n") {
+/// Удаляет устаревшие MOC-файлы нитей (переименованных/удалённых) и «Без нити»,
+/// если в базе больше нет таких нитей. Чужие файлы не трогает: удаляются только
+/// сгенерированные файлы с frontmatter `type: thread` / `type: inbox`.
+fn remove_stale_thread_mocs(threads_dir: &Path, current: &HashSet<String>) -> Result<()> {
+    for entry in fs::read_dir(threads_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if current.contains(stem) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if content.starts_with("---\ntype: thread\n") || content.starts_with("---\ntype: inbox\n") {
             fs::remove_file(&path)?;
         }
     }
@@ -378,6 +419,7 @@ pub fn export_obsidian(
         let mut md = String::new();
         md.push_str("---\n");
         md.push_str(&format!("id: {}\n", note.id));
+        md.push_str(&format!("uid: {}\n", yaml_escape(&note.uid)));
         md.push_str(&format!("kind: {}\n", note.kind.as_str()));
         md.push_str(&format!("confidence: {}\n", note.confidence.as_str()));
         match &note.thread {
@@ -425,6 +467,10 @@ pub fn export_obsidian(
         md.push_str(&format!("archived: {}\n", note.archived));
         md.push_str(&format!("created: {}\n", note.created_at.to_rfc3339()));
         md.push_str(&format!("updated: {}\n", note.updated_at.to_rfc3339()));
+        md.push_str(&format!(
+            "sync_hash: {}\n",
+            yaml_escape(&note.content_hash())
+        ));
         md.push_str(&format!("visits: {}\n", note.visits));
         if let Some(score) = score_map.get(&note.id) {
             md.push_str(&format!("reliability: {:.3}\n", score.reliability));
@@ -461,12 +507,16 @@ pub fn export_obsidian(
         md.push_str("\n\n");
         md.push_str(&rewrite_links_to_obsidian(&note.body, &note_names));
         md.push('\n');
-        fs::write(notes_dir.join(format!("{stem}.md")), md)?;
+        write_file_atomic(&notes_dir.join(format!("{stem}.md")), md.as_bytes())?;
     }
     remove_stale_obsidian_note_files(&notes_dir, &note_names)?;
 
     // MOC-файлы нитей.
     let mut moc_bodies: HashMap<Option<i64>, String> = HashMap::new();
+    let mut current_mocs: HashSet<String> = thread_names.values().cloned().collect();
+    if has_inbox {
+        current_mocs.insert(inbox_stem.clone());
+    }
     for summary in &thread_summaries {
         let thread = &summary.thread;
         let stem = &thread_names[&thread.id];
@@ -506,7 +556,7 @@ pub fn export_obsidian(
                 archived
             ));
         }
-        fs::write(threads_dir.join(format!("{stem}.md")), &md)?;
+        write_file_atomic(&threads_dir.join(format!("{stem}.md")), md.as_bytes())?;
         moc_bodies.insert(Some(thread.id), stem.clone());
     }
     if has_inbox {
@@ -531,10 +581,9 @@ pub fn export_obsidian(
                 archived
             ));
         }
-        fs::write(threads_dir.join(format!("{inbox_stem}.md")), &md)?;
-    } else {
-        remove_stale_inbox_moc(&threads_dir)?;
+        write_file_atomic(&threads_dir.join(format!("{inbox_stem}.md")), md.as_bytes())?;
     }
+    remove_stale_thread_mocs(&threads_dir, &current_mocs)?;
 
     // README / точка входа.
     let mut index = String::new();
@@ -571,7 +620,7 @@ pub fn export_obsidian(
             )
         ));
     }
-    fs::write(out_dir.join("README.md"), &index)?;
+    write_file_atomic(&out_dir.join("README.md"), index.as_bytes())?;
 
     // Canvas-карта: нить → заметки, плюс рёбра-ссылки между заметками.
     let mut nodes: Vec<serde_json::Value> = Vec::new();
@@ -675,16 +724,16 @@ pub fn export_obsidian(
     let canvas = serde_json::json!({ "nodes": nodes, "edges": edges });
     let mut canvas_text = serde_json::to_string_pretty(&canvas)?;
     canvas_text.push('\n');
-    fs::write(out_dir.join(canvas_name), canvas_text)?;
+    write_file_atomic(&out_dir.join(canvas_name), canvas_text.as_bytes())?;
 
     // Настройки Obsidian по умолчанию: если пользователь уже настроил vault — не трогаем.
     let obsidian_dir = out_dir.join(".obsidian");
     fs::create_dir_all(&obsidian_dir)?;
     let app_path = obsidian_dir.join("app.json");
     if !app_path.exists() {
-        fs::write(
+        write_file_atomic(
             &app_path,
-            "{\n  \"strictLineBreaks\": false,\n  \"readableLineLength\": true,\n  \"showInlineTitle\": false,\n  \"newLinkFormat\": \"shortest\",\n  \"useMarkdownLinks\": false,\n  \"alwaysUpdateLinks\": true\n}\n",
+            b"{\n  \"strictLineBreaks\": false,\n  \"readableLineLength\": true,\n  \"showInlineTitle\": false,\n  \"newLinkFormat\": \"shortest\",\n  \"useMarkdownLinks\": false,\n  \"alwaysUpdateLinks\": true\n}\n",
         )?;
     }
     let graph_path = obsidian_dir.join("graph.json");
@@ -721,7 +770,7 @@ pub fn export_obsidian(
         });
         let mut graph_text = serde_json::to_string_pretty(&graph)?;
         graph_text.push('\n');
-        fs::write(&graph_path, graph_text)?;
+        write_file_atomic(&graph_path, graph_text.as_bytes())?;
     }
 
     // Шаблоны заметок Obsidian (создаются один раз, пользовательские не трогаем).
@@ -729,23 +778,24 @@ pub fn export_obsidian(
     fs::create_dir_all(&templates_dir)?;
     let template_path = templates_dir.join("Нить — заметка.md");
     if !template_path.exists() {
-        fs::write(
+        write_file_atomic(
             &template_path,
-            "---\nid: 0\nkind: thought\nconfidence: fact\nthread: null\nproject: null\ntags:\n  - нить/мысль\npinned: false\narchived: false\ncreated: {{date:YYYY-MM-DDTHH:mm:ssZ}}\nupdated: {{date:YYYY-MM-DDTHH:mm:ssZ}}\nvisits: 0\n---\n\n# #0 · мысль\n\n",
+            "---\nid: 0\nkind: thought\nconfidence: fact\nthread: null\nproject: null\ntags:\n  - нить/мысль\npinned: false\narchived: false\ncreated: {{date:YYYY-MM-DDTHH:mm:ssZ}}\nupdated: {{date:YYYY-MM-DDTHH:mm:ssZ}}\nvisits: 0\n---\n\n# #0 · мысль\n\n"
+                .as_bytes(),
         )?;
     }
     let templates_cfg = obsidian_dir.join("templates.json");
     if !templates_cfg.exists() {
-        fs::write(
+        write_file_atomic(
             &templates_cfg,
-            "{\n  \"folder\": \"Templates\",\n  \"dateFormat\": \"YYYY-MM-DD\",\n  \"timeFormat\": \"HH:mm\"\n}\n",
+            b"{\n  \"folder\": \"Templates\",\n  \"dateFormat\": \"YYYY-MM-DD\",\n  \"timeFormat\": \"HH:mm\"\n}\n",
         )?;
     }
 
     // Дашборд с запросами Dataview (генерируемый файл, обновляется при экспорте).
     let dashboard_path = out_dir.join("Дашборд.md");
     let dashboard = "# Нить · Дашборд\n\n> Если установлен плагин Dataview, ниже — живые таблицы по заметкам; без него видны только заголовки.\n\n## Вопросы без ответа\n\n```dataview\nTABLE id, kind, thread, created\nFROM \"notes\"\nWHERE kind = \"question\"\nSORT created DESC\n```\n\n## Гипотезы и наблюдения (не факты)\n\n```dataview\nTABLE id, confidence, reliability, support, contradict, thread, project, created\nFROM \"notes\"\nWHERE confidence != \"fact\"\nSORT reliability DESC\n```\n\n## Доказательства и достоверность\n\n```dataview\nTABLE id, kind, confidence, reliability, support, contradict, maturity\nFROM \"notes\"\nWHERE kind = \"decision\" OR confidence != \"fact\"\nSORT reliability DESC\n```\n\n## Решения\n\n```dataview\nTABLE id, confidence, reliability, maturity, thread, project, created\nFROM \"notes\"\nWHERE kind = \"decision\"\nSORT maturity DESC\n```\n\n## Последние заметки\n\n```dataview\nTABLE id, kind, confidence, thread, project, created\nFROM \"notes\"\nSORT created DESC\nLIMIT 20\n```\n\n## По проектам\n\n```dataview\nTABLE length(rows) AS \"Заметок\"\nFROM \"notes\"\nGROUP BY project\n```\n";
-    fs::write(&dashboard_path, dashboard)?;
+    write_file_atomic(&dashboard_path, dashboard.as_bytes())?;
 
     let files = notes.len() + thread_summaries.len() + usize::from(has_inbox) + 3;
     Ok(ObsidianSummary {
@@ -762,10 +812,26 @@ fn unquote_yaml(value: &str) -> String {
         return String::new();
     }
     if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        return v[1..v.len() - 1]
-            .replace("\\n", "\n")
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\");
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        }
+        return out;
     }
     if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
         return v[1..v.len() - 1].replace("''", "'");
@@ -801,12 +867,13 @@ fn rewrite_obsidian_links_to_nit(body: &str) -> String {
                             continue;
                         }
                     }
-                } else if let Some(id) = inner.trim().strip_prefix("#") {
-                    if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
-                        out.push_str(&format!("[[#{id}]]"));
-                        i = j + 2;
-                        continue;
-                    }
+                } else if let Some(id) = inner.trim().strip_prefix("#")
+                    && !id.is_empty()
+                    && id.chars().all(|c| c.is_ascii_digit())
+                {
+                    out.push_str(&format!("[[#{id}]]"));
+                    i = j + 2;
+                    continue;
                 }
             }
         }
@@ -860,6 +927,8 @@ fn parse_obsidian_note(text: &str, now: DateTime<Utc>) -> Option<Note> {
     let body_part = &rest[end + 5..];
 
     let mut id = 0i64;
+    let mut uid = String::new();
+    let mut sync_hash: Option<String> = None;
     let mut kind = Kind::Thought;
     let mut confidence = Confidence::Fact;
     let mut thread: Option<String> = None;
@@ -895,6 +964,11 @@ fn parse_obsidian_note(text: &str, now: DateTime<Utc>) -> Option<Note> {
         let value = value.trim();
         match key {
             "id" => id = value.parse().unwrap_or(0),
+            "uid" => uid = unquote_yaml(value),
+            "sync_hash" => {
+                let v = unquote_yaml(value);
+                sync_hash = (!v.is_empty() && v != "null" && v != "~").then_some(v);
+            }
             "kind" => {
                 if let Ok(k) = value.parse::<Kind>() {
                     kind = k;
@@ -990,17 +1064,12 @@ fn parse_obsidian_note(text: &str, now: DateTime<Utc>) -> Option<Note> {
     while lines.first().is_some_and(|l| l.trim().is_empty()) {
         lines.remove(0);
     }
-    // Строка метаданных экспорта начинается с даты «27 декабря 2026, 15:39 · …».
+    // Строка метаданных экспорта начинается с даты «27 декабря 2026, 15:39»;
+    // дальше через « · » могут идти уверенность/нить/проект/флаги.
     if let Some(first) = lines.first() {
         let f = first.trim();
-        if f.contains(" · ")
-            && f.chars().next().is_some_and(|c| c.is_ascii_digit())
-            && (f.contains("нить:")
-                || f.contains("проект:")
-                || f.contains("★ закреплено")
-                || f.contains("в архиве")
-                || f.contains(", "))
-        {
+        let head = f.split(" · ").next().unwrap_or(f);
+        if crate::format::parse_full_local(head).is_some() {
             lines.remove(0);
         }
     }
@@ -1013,6 +1082,7 @@ fn parse_obsidian_note(text: &str, now: DateTime<Utc>) -> Option<Note> {
     }
     Some(Note {
         id,
+        uid,
         body: body.trim().to_string(),
         kind,
         thread_id: None,
@@ -1029,6 +1099,7 @@ fn parse_obsidian_note(text: &str, now: DateTime<Utc>) -> Option<Note> {
         context,
         why,
         about,
+        exported_hash: sync_hash,
     })
 }
 
@@ -1110,20 +1181,23 @@ pub fn parse_markdown_text(text: &str, now: DateTime<Utc>) -> Result<(Vec<Thread
     let mut i = body_start;
     while i < lines.len() {
         let line = lines[i];
-        if line.trim_start().starts_with("## #") {
-            push_section(&mut section, &mut notes);
-            section.push(line.to_string());
-        } else if line.trim() == "---" {
-            let next_is_note = lines[i + 1..]
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            let next_non_empty = lines[i + 1..]
                 .iter()
                 .find(|l| !l.trim().is_empty())
-                .map(|l| l.trim_start().starts_with("## #"))
-                .unwrap_or(true);
-            if next_is_note {
+                .map(|l| l.trim());
+            if next_non_empty.is_none_or(is_note_header) {
                 push_section(&mut section, &mut notes);
             } else if !section.is_empty() {
+                // Горизонтальная черта внутри тела заметки — часть текста.
                 section.push(line.to_string());
             }
+        } else if is_note_header(trimmed) && section.iter().all(|l| l.trim().is_empty()) {
+            // Заголовок новой заметки. Такой же текст внутри тела (без
+            // разделителя `---` перед ним) остаётся частью тела.
+            section.clear();
+            section.push(line.to_string());
         } else if !section.is_empty() {
             section.push(line.to_string());
         }
@@ -1144,11 +1218,37 @@ pub fn parse_markdown_text(text: &str, now: DateTime<Utc>) -> Result<(Vec<Thread
     Ok((threads, notes))
 }
 
+/// Заголовок заметки экспорта: `## #ID · вид · дата`.
+fn is_note_header(line: &str) -> bool {
+    let Some(rest) = line.trim().strip_prefix("## #") else {
+        return false;
+    };
+    let mut parts = rest.splitn(3, " · ");
+    let Some(id_text) = parts.next() else {
+        return false;
+    };
+    let Some(kind_label) = parts.next() else {
+        return false;
+    };
+    let Some(date_text) = parts.next() else {
+        return false;
+    };
+    let id_ok = !id_text.trim().is_empty()
+        && id_text.trim().chars().all(|c| c.is_ascii_digit())
+        && id_text.trim().parse::<i64>().is_ok_and(|id| id > 0);
+    let kind_ok = matches!(
+        kind_label.trim(),
+        "мысль" | "решение" | "вопрос" | "находка"
+    );
+    id_ok && kind_ok && parse_full_local(date_text.trim()).is_some()
+}
+
 fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
     let header = lines.first()?.trim();
     let header = header.strip_prefix("## #")?;
     let mut parts = header.splitn(3, " · ");
-    let _id = parts.next()?.trim();
+    let id_text = parts.next()?.trim();
+    let id = id_text.parse::<i64>().unwrap_or(0);
     let kind_label = parts.next()?.trim();
     let date_text = parts.next()?.trim();
     let kind = match kind_label {
@@ -1201,6 +1301,9 @@ fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
     let body = lines
         .get(idx..)
         .unwrap_or(&[])
+        .iter()
+        .map(|line| unescape_markdown_body_line(line))
+        .collect::<Vec<_>>()
         .join("\n")
         .trim()
         .to_string();
@@ -1208,7 +1311,8 @@ fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
         return None;
     }
     Some(Note {
-        id: 0,
+        id,
+        uid: String::new(),
         body,
         kind,
         thread_id: None,
@@ -1225,6 +1329,7 @@ fn parse_markdown_note(lines: &[String], now: DateTime<Utc>) -> Option<Note> {
         context,
         why,
         about,
+        exported_hash: None,
     })
 }
 
@@ -1312,9 +1417,49 @@ fn render_note(note: &Note) -> String {
         out.push_str(&meta.join(" · "));
         out.push_str("\n\n");
     }
-    out.push_str(note.body.trim());
-    out.push_str("\n\n---\n\n");
+    for line in note.body.trim().lines() {
+        out.push_str(&escape_markdown_body_line(line));
+        out.push('\n');
+    }
+    out.push_str("\n---\n\n");
     out
+}
+
+/// Строка тела, которую парсер Markdown-импорта принял бы за разделитель
+/// заметок или заголовок новой заметки.
+fn is_markdown_structure_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed == "---" || is_note_header(trimmed)
+}
+
+/// Экранировать структурные строки внутри тела (`---` и `## #…`):
+/// ведущий `\` не даёт парсеру принять их за разметку, а при чтении снимается.
+fn escape_markdown_body_line(line: &str) -> String {
+    let indent_len = line.len() - line.trim_start().len();
+    let (indent, rest) = line.split_at(indent_len);
+    let needs_escape = is_markdown_structure_line(rest)
+        || rest
+            .strip_prefix('\\')
+            .is_some_and(is_markdown_structure_line);
+    if needs_escape {
+        format!("{indent}\\{rest}")
+    } else {
+        line.to_string()
+    }
+}
+
+fn unescape_markdown_body_line(line: &str) -> String {
+    let indent_len = line.len() - line.trim_start().len();
+    let (indent, rest) = line.split_at(indent_len);
+    if let Some(stripped) = rest.strip_prefix('\\')
+        && (is_markdown_structure_line(stripped)
+            || stripped
+                .strip_prefix('\\')
+                .is_some_and(is_markdown_structure_line))
+    {
+        return format!("{indent}{stripped}");
+    }
+    line.to_string()
 }
 
 /// Slug для имени файла: Unicode-буквы/цифры в нижнем регистре, остальное — дефис.
@@ -1672,6 +1817,8 @@ mod tests {
         updated.archived = true;
         let mut fresh = p2.clone();
         fresh.id = 99;
+        fresh.uid.clear();
+        fresh.exported_hash = None;
         fresh.body = "Новая заметка из Obsidian".to_string();
         fresh.created_at = at(28, 10);
         fresh.updated_at = at(28, 10);
@@ -1718,6 +1865,65 @@ mod tests {
     }
 
     #[test]
+    fn markdown_roundtrip_keeps_separators_and_fake_headers_in_body() {
+        let mut store = Store::open_in_memory().unwrap();
+        let header_like = format!(
+            "## #99 · мысль · {}",
+            crate::format::format_full(&at(25, 12))
+        );
+        let tricky_body = format!(
+            "Первая строка\n\n---\n\n{header_like}\n\n\\{header_like}\n\n\\---\n\nПосле разделителя\n---"
+        );
+        store
+            .add_note(&NewNote::new(&tricky_body).thread("Т"), at(25, 10))
+            .unwrap();
+        store
+            .add_note(&NewNote::new("Вторая заметка").thread("Т"), at(26, 10))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("export");
+        export_markdown(&store, &out, at(27, 15)).unwrap();
+        let (_, notes) = parse_markdown_dir(&out, at(27, 16)).unwrap();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        let first = notes.iter().find(|n| n.id == 1).unwrap();
+        assert_eq!(first.body, tricky_body);
+        let second = notes.iter().find(|n| n.id == 2).unwrap();
+        assert_eq!(second.body, "Вторая заметка");
+    }
+
+    #[test]
+    fn obsidian_frontmatter_provides_uid_and_sync_hash() {
+        let mut store = Store::open_in_memory().unwrap();
+        let note = store
+            .add_note(
+                &NewNote::new("Текст с [[#2]]")
+                    .thread("Нить")
+                    .context("контекст")
+                    .why("причина \"в кавычках\" и \\ слэш")
+                    .about("тема"),
+                at(25, 10),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("vault");
+        export_obsidian(&store, &out, at(27, 15)).unwrap();
+        let parsed = parse_obsidian_vault(&out, at(27, 16)).unwrap();
+        let p = parsed.iter().find(|n| n.id == 1).unwrap();
+        assert_eq!(p.uid, note.uid);
+        assert_eq!(
+            p.exported_hash.as_deref(),
+            Some(note.content_hash().as_str())
+        );
+        assert_eq!(p.body, "Текст с [[#2]]");
+        assert_eq!(p.context.as_deref(), Some("контекст"));
+        assert_eq!(p.why.as_deref(), Some("причина \"в кавычках\" и \\ слэш"));
+        assert_eq!(p.about.as_deref(), Some("тема"));
+        assert_eq!(unquote_yaml("\"\\\\n\""), "\\n");
+        assert_eq!(unquote_yaml("\"a\\nb\""), "a\nb");
+        assert_eq!(unquote_yaml("\"\\\"q\\\"\""), "\"q\"");
+    }
+
+    #[test]
     fn json_export_contains_everything() {
         let mut store = Store::open_in_memory().unwrap();
         store
@@ -1732,8 +1938,10 @@ mod tests {
         let now = at(27, 15);
         let text = render_json(&store, now).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["version"], 1);
+        assert_eq!(value["version"], JSON_VERSION);
         assert_eq!(value["exported_at"], "2026-12-27T15:00:00Z");
+        assert!(value["confidence_history"].as_array().is_some());
+        assert!(value["notes"][0]["uid"].as_str().is_some());
         assert_eq!(value["threads"].as_array().unwrap().len(), 1);
         assert_eq!(value["threads"][0]["name"], "Т");
         let notes = value["notes"].as_array().unwrap();

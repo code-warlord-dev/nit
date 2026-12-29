@@ -11,10 +11,12 @@ use crate::model::{
 use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE threads (
@@ -91,15 +93,15 @@ CREATE INDEX idx_note_links_to ON note_links(to_note_id);
 
 const NOTE_COLUMNS: &str = "n.id, n.body, n.kind, n.thread_id, th.name, n.project, n.pinned, \
      n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at, n.confidence, \
-     n.context, n.why, n.about";
+     n.context, n.why, n.about, n.uid";
 
 const NOTE_SELECT: &str = "SELECT n.id, n.body, n.kind, n.thread_id, th.name, n.project, n.pinned, \
      n.archived, n.created_at, n.updated_at, n.visits, n.last_visited_at, n.confidence, \
-     n.context, n.why, n.about \
+     n.context, n.why, n.about, n.uid \
      FROM notes n LEFT JOIN threads th ON th.id = n.thread_id";
 
 /// Запись журнала изменений уверенности.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfidenceChange {
     pub note_id: i64,
     pub old: Option<String>,
@@ -127,10 +129,16 @@ impl Store {
 
     /// Открыть базу и включить автоматические резервные копии в `backup_dir`:
     /// после каждого успешного изменения базы делается дневной снимок.
+    /// Перед миграцией существующей базы на новую схему снимается уникальный
+    /// страховочный снимок старой версии.
     pub fn open_with_backup(path: &Path, backup_dir: Option<&Path>) -> Result<Self> {
-        let mut store = Self::open(path)?;
-        store.backup_dir = backup_dir.map(Path::to_path_buf);
-        Ok(store)
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::from_connection_with_backup(conn, backup_dir.map(Path::to_path_buf))
     }
 
     /// Открыть базу в памяти (для тестов и экспериментов).
@@ -139,20 +147,42 @@ impl Store {
         Self::from_connection(conn)
     }
 
-    fn from_connection(mut conn: Connection) -> Result<Self> {
+    fn from_connection(conn: Connection) -> Result<Self> {
+        Self::from_connection_with_backup(conn, None)
+    }
+
+    fn from_connection_with_backup(
+        mut conn: Connection,
+        backup_dir: Option<PathBuf>,
+    ) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         // WAL для файловых баз; для :memory: SQLite сам вернёт "memory".
-        let _ = conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()));
+        // Ошибку PRAGMA не глотаем: если режим не включился, сообщаем об этом.
+        let journal_mode: String =
+            conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") && !journal_mode.eq_ignore_ascii_case("memory")
+        {
+            eprintln!(
+                "предупреждение: не удалось включить режим WAL (journal_mode={journal_mode})"
+            );
+        }
         // Все транзакции по умолчанию — IMMEDIATE: блокировка на запись берётся
         // в начале транзакции и ждёт busy_timeout, а не падает с SQLITE_BUSY
         // после чтения (важно для параллельных процессов `nit add`).
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
-        Self::migrate(&mut conn)?;
-        Ok(Self {
-            conn,
-            backup_dir: None,
-        })
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(NitError::Other(format!(
+                "база создана более новой версией nit (схема {version}, поддерживается {SCHEMA_VERSION})"
+            )));
+        }
+        let mut store = Self { conn, backup_dir };
+        if version > 0 && version < SCHEMA_VERSION {
+            store.backup_before_destructive();
+        }
+        Self::migrate(&mut store.conn)?;
+        Ok(store)
     }
 
     /// Сделать дневной снимок после успешной записи. Ошибка резервной копии
@@ -169,6 +199,39 @@ impl Store {
             ),
             Err(err) => eprintln!("предупреждение: резервная копия не сделана: {err}"),
         }
+    }
+
+    /// Сделать уникальный страховочный снимок перед разрушающей операцией
+    /// (`rm`, импорт, полное восстановление). Ошибка копии не отменяет операцию,
+    /// но предупреждает пользователя.
+    fn backup_before_destructive(&self) {
+        let Some(dir) = self.backup_dir.as_deref() else {
+            return;
+        };
+        match backup::safety_snapshot(&self.conn, dir, Local::now()) {
+            Ok(Some(_)) => {}
+            Ok(None) => eprintln!(
+                "предупреждение: резервная копия не сделана — каталог {} недоступен",
+                dir.display()
+            ),
+            Err(err) => eprintln!("предупреждение: резервная копия не сделана: {err}"),
+        }
+    }
+
+    fn has_any_data(&self) -> Result<bool> {
+        let value: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes) OR EXISTS(SELECT 1 FROM threads)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(value != 0)
+    }
+
+    fn backup_before_destructive_if_needed(&self) -> Result<()> {
+        if self.has_any_data()? {
+            self.backup_before_destructive();
+        }
+        Ok(())
     }
 
     fn migrate(conn: &mut Connection) -> Result<()> {
@@ -232,6 +295,16 @@ impl Store {
             version = 5;
             tx.pragma_update(None, "user_version", version)?;
         }
+        if version < 6 {
+            tx.execute_batch("ALTER TABLE notes ADD COLUMN uid TEXT;")?;
+            tx.execute(
+                "UPDATE notes SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL OR uid = ''",
+                [],
+            )?;
+            tx.execute_batch("CREATE UNIQUE INDEX idx_notes_uid ON notes(uid);")?;
+            version = 6;
+            tx.pragma_update(None, "user_version", version)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -261,9 +334,10 @@ impl Store {
         let context = clean_opt(&new.context);
         let why = clean_opt(&new.why);
         let about = clean_opt(&new.about);
+        let uid = new_uid(&tx)?;
         tx.execute(
-            "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, created_at, updated_at, confidence, context, why, about) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, created_at, updated_at, confidence, context, why, about, uid) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 thread_id,
                 body,
@@ -276,6 +350,7 @@ impl Store {
                 context,
                 why,
                 about,
+                uid,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -299,18 +374,7 @@ impl Store {
     }
 
     fn get_note_opt(&self, id: i64) -> Result<Option<Note>> {
-        let mut note = self
-            .conn
-            .query_row(
-                &format!("{NOTE_SELECT} WHERE n.id = ?1"),
-                [id],
-                note_from_row,
-            )
-            .optional()?;
-        if let Some(ref mut note) = note {
-            note.tags = self.load_tags(note.id)?;
-        }
-        Ok(note)
+        fetch_note_conn(&self.conn, id)
     }
 
     /// Список заметок по фильтру.
@@ -327,10 +391,9 @@ impl Store {
         let rows = stmt.query_map(params_from_iter(params.iter()), note_from_row)?;
         let mut notes = Vec::new();
         for row in rows {
-            let mut note = row?;
-            note.tags = self.load_tags(note.id)?;
-            notes.push(note);
+            notes.push(row?);
         }
+        self.attach_tags_batch(&mut notes)?;
         Ok(notes)
     }
 
@@ -364,8 +427,8 @@ impl Store {
             return Err(NitError::NoteNotFound(id));
         }
         sync_links(&tx, id, &body)?;
+        bump_thread_of_note(&tx, id, now)?;
         tx.commit()?;
-        self.bump_thread_of_note(id, now)?;
         self.backup_after_write();
         self.get_note(id)
     }
@@ -395,26 +458,57 @@ impl Store {
         Ok(())
     }
 
-    /// Импортировать нити и заметки из JSON-бэкапа (`nit export --format json`).
-    /// Повторный импорт пропускает заметки с тем же текстом, видом, нитью и датой создания.
-    /// Сохраняются теги, проект, закрепление, архив, визиты, даты и связи из текста.
+    /// Слить нити и заметки из JSON-бэкапа или Markdown-экспорта в текущую базу.
+    /// Повторный импорт пропускает уже существующие заметки (по `uid` или сигнатуре).
+    /// В непустую базу заметки добавляются с новыми номерами, а ссылки `[[#ID]]`
+    /// в импортируемом тексте переписываются по карте `old_id → new_id`; таким
+    /// образом импорт не ломает связи и не указывает на чужие заметки.
     pub fn import_export(&mut self, threads: &[Thread], notes: &[Note]) -> Result<ImportSummary> {
+        self.import_export_with_history(threads, notes, &[])
+    }
+
+    /// То же, что [`Store::import_export`], но с журналом уверенности из JSON v2.
+    pub fn import_export_with_history(
+        &mut self,
+        threads: &[Thread],
+        notes: &[Note],
+        history: &[ConfidenceChange],
+    ) -> Result<ImportSummary> {
+        validate_history(history)?;
         let mut summary = ImportSummary::default();
+        self.backup_before_destructive_if_needed()?;
         let tx = self.conn.transaction()?;
+        let notes_empty: i64 = tx.query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))?;
+        let threads_empty: i64 =
+            tx.query_row("SELECT COUNT(*) FROM threads", [], |row| row.get(0))?;
+        let preserve_note_ids = notes_empty == 0;
+        let preserve_thread_ids = threads_empty == 0;
+
+        let mut used_thread_ids: HashSet<i64> = HashSet::new();
         for thread in threads {
             let clean = clean_name(&thread.name);
             if clean.is_empty() {
                 continue;
             }
             let key = normalize_key(&clean);
-            let existing: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM threads WHERE name_key = ?1",
-                    [&key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if existing.is_none() {
+            if thread_exists_conn(&tx, &key)? {
+                continue;
+            }
+            if preserve_thread_ids && thread.id > 0 && !used_thread_ids.contains(&thread.id) {
+                tx.execute(
+                    "INSERT INTO threads (id, name, name_key, summary, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        thread.id,
+                        clean,
+                        key,
+                        thread.summary.trim(),
+                        ts(thread.created_at),
+                        ts(thread.updated_at),
+                    ],
+                )?;
+                used_thread_ids.insert(thread.id);
+            } else {
                 tx.execute(
                     "INSERT INTO threads (name, name_key, summary, created_at, updated_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -426,51 +520,28 @@ impl Store {
                         ts(thread.updated_at),
                     ],
                 )?;
-                summary.threads_added += 1;
             }
+            summary.threads_added += 1;
         }
+
+        struct PendingImport {
+            target_id: i64,
+            body: String,
+            confidence: Confidence,
+            created_at: DateTime<Utc>,
+        }
+        let mut pending: Vec<PendingImport> = Vec::new();
+        let mut id_map: HashMap<i64, i64> = HashMap::new();
+        let mut added_map: HashMap<i64, i64> = HashMap::new();
+        let mut used_source_ids: HashSet<i64> = HashSet::new();
 
         for note in notes {
             let body = validate_body(&note.body)?;
-            let thread_id = match note.thread.as_deref() {
-                Some(name) => {
-                    let clean = clean_name(name);
-                    if clean.is_empty() {
-                        None
-                    } else {
-                        let key = normalize_key(&clean);
-                        let existing: Option<i64> = tx
-                            .query_row(
-                                "SELECT id FROM threads WHERE name_key = ?1",
-                                [&key],
-                                |row| row.get(0),
-                            )
-                            .optional()?;
-                        match existing {
-                            Some(id) => Some(id),
-                            None => {
-                                tx.execute(
-                                    "INSERT INTO threads (name, name_key, summary, created_at, updated_at) \
-                                     VALUES (?1, ?2, '', ?3, ?3)",
-                                    params![clean, key, ts(note.created_at)],
-                                )?;
-                                summary.threads_added += 1;
-                                Some(tx.last_insert_rowid())
-                            }
-                        }
-                    }
+            let thread_id = import_thread_id(&tx, note, &mut summary)?;
+            if let Some(existing_id) = find_duplicate_note(&tx, note, &body, thread_id)? {
+                if note.id > 0 {
+                    id_map.entry(note.id).or_insert(existing_id);
                 }
-                None => None,
-            };
-            let exists: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM notes WHERE body = ?1 AND kind = ?2 AND created_at = ?3 \
-                     AND thread_id IS ?4",
-                    params![body, note.kind.as_str(), ts(note.created_at), thread_id,],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if exists.is_some() {
                 summary.notes_skipped += 1;
                 continue;
             }
@@ -481,45 +552,432 @@ impl Store {
                 .filter(|s| !s.is_empty());
             let project_key = project.as_deref().map(normalize_key);
             let last_visited = note.last_visited_at.map(ts);
-            tx.execute(
-                "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, archived, \
-                 created_at, updated_at, visits, last_visited_at, confidence, context, why, about) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                params![
-                    thread_id,
-                    body,
-                    note.kind.as_str(),
-                    project,
-                    project_key,
-                    note.pinned as i64,
-                    note.archived as i64,
-                    ts(note.created_at),
-                    ts(note.updated_at),
-                    note.visits,
-                    last_visited,
-                    note.confidence.as_str(),
-                    note.context,
-                    note.why,
-                    note.about,
-                ],
-            )?;
-            let id = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
-                 VALUES (?1, NULL, ?2, ?3)",
-                params![id, note.confidence.as_str(), ts(note.created_at)],
-            )?;
+            let uid = if note.uid.trim().is_empty() {
+                new_uid(&tx)?
+            } else {
+                note.uid.trim().to_string()
+            };
+            let explicit_id = preserve_note_ids
+                && note.id > 0
+                && !used_source_ids.contains(&note.id)
+                && !note_id_exists(&tx, note.id)?;
+            let target_id = if explicit_id {
+                tx.execute(
+                    "INSERT INTO notes (id, thread_id, body, kind, project, project_key, pinned, \
+                     archived, created_at, updated_at, visits, last_visited_at, confidence, \
+                     context, why, about, uid) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    params![
+                        note.id,
+                        thread_id,
+                        body,
+                        note.kind.as_str(),
+                        project,
+                        project_key,
+                        note.pinned as i64,
+                        note.archived as i64,
+                        ts(note.created_at),
+                        ts(note.updated_at),
+                        note.visits,
+                        last_visited,
+                        note.confidence.as_str(),
+                        note.context,
+                        note.why,
+                        note.about,
+                        uid,
+                    ],
+                )?;
+                note.id
+            } else {
+                tx.execute(
+                    "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, \
+                     archived, created_at, updated_at, visits, last_visited_at, confidence, \
+                     context, why, about, uid) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    params![
+                        thread_id,
+                        body,
+                        note.kind.as_str(),
+                        project,
+                        project_key,
+                        note.pinned as i64,
+                        note.archived as i64,
+                        ts(note.created_at),
+                        ts(note.updated_at),
+                        note.visits,
+                        last_visited,
+                        note.confidence.as_str(),
+                        note.context,
+                        note.why,
+                        note.about,
+                        uid,
+                    ],
+                )?;
+                tx.last_insert_rowid()
+            };
+            if note.id > 0 {
+                used_source_ids.insert(note.id);
+                id_map.entry(note.id).or_insert(target_id);
+                added_map.entry(note.id).or_insert(target_id);
+            }
             let tags = normalize_tags(&note.tags)?;
             for tag in &tags {
-                attach_tag(&tx, id, tag)?;
+                attach_tag(&tx, target_id, tag)?;
             }
-            sync_links(&tx, id, &body)?;
+            pending.push(PendingImport {
+                target_id,
+                body,
+                confidence: note.confidence,
+                created_at: note.created_at,
+            });
             summary.notes_added += 1;
         }
+
+        // Ссылки на отсутствующие в бэкапе заметки не должны случайно указывать
+        // на чужие заметки с тем же номером в принимающей базе: если номер уже
+        // занят — уводим ссылку на зарезервированный свободный номер. Если номер
+        // свободен, оставляем его висячим, но поднимаем AUTOINCREMENT выше всех
+        // упомянутых номеров, чтобы будущие заметки его не заняли.
+        let mut referenced: Vec<i64> = Vec::new();
+        for item in &pending {
+            for target in extract_note_links(&item.body) {
+                if !referenced.contains(&target) {
+                    referenced.push(target);
+                }
+            }
+        }
+        let max_existing: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM notes", [], |row| {
+                row.get::<_, i64>(0)
+            })?;
+        let mut seq_floor = max_existing;
+        let mut next_reserved = max_existing + 1;
+        let mut reserved_used = false;
+        for old_id in referenced {
+            if id_map.contains_key(&old_id) {
+                continue;
+            }
+            if note_id_exists(&tx, old_id)? {
+                id_map.insert(old_id, next_reserved);
+                seq_floor = seq_floor.max(next_reserved);
+                next_reserved += 1;
+                reserved_used = true;
+            } else {
+                seq_floor = seq_floor.max(old_id);
+            }
+        }
+        if reserved_used || seq_floor > max_existing {
+            reserve_autoincrement(&tx, "notes", seq_floor + 1)?;
+        }
+
+        for item in &pending {
+            let rewritten = rewrite_link_ids(&item.body, &id_map);
+            if rewritten != item.body {
+                tx.execute(
+                    "UPDATE notes SET body = ?1 WHERE id = ?2",
+                    params![rewritten, item.target_id],
+                )?;
+            }
+            sync_links(&tx, item.target_id, &rewritten)?;
+        }
+
+        let mut history_recorded: HashSet<i64> = HashSet::new();
+        for change in history {
+            let Some(target_id) = added_map.get(&change.note_id).copied() else {
+                continue;
+            };
+            let old = change.old.as_deref().map(strict_confidence).transpose()?;
+            let new = strict_confidence(&change.new)?;
+            tx.execute(
+                "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    target_id,
+                    old.map(Confidence::as_str),
+                    new.as_str(),
+                    change.changed_at
+                ],
+            )?;
+            history_recorded.insert(target_id);
+        }
+        for item in &pending {
+            if !history_recorded.contains(&item.target_id) {
+                tx.execute(
+                    "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                     VALUES (?1, NULL, ?2, ?3)",
+                    params![
+                        item.target_id,
+                        item.confidence.as_str(),
+                        ts(item.created_at)
+                    ],
+                )?;
+            }
+        }
+
         tx.commit()?;
         if summary.notes_added > 0 || summary.threads_added > 0 {
             self.backup_after_write();
         }
+        Ok(summary)
+    }
+
+    /// Полностью заменить содержимое базы данными JSON-бэкапа (восстановление).
+    /// Перед очисткой делается страховочный снимок; номера, `uid`, теги, связи
+    /// и журнал уверенности восстанавливаются один в один.
+    pub fn restore_export(
+        &mut self,
+        threads: &[Thread],
+        notes: &[Note],
+        history: &[ConfidenceChange],
+    ) -> Result<ImportSummary> {
+        // Проверяем бэкап целиком до удаления текущих данных и до страховочного
+        // снимка: повреждённый файл не должен трогать базу.
+        validate_history(history)?;
+        let mut seen_uids: HashSet<String> = HashSet::new();
+        let mut seen_note_ids: HashSet<i64> = HashSet::new();
+        for note in notes {
+            validate_body(&note.body)?;
+            let uid = note.uid.trim();
+            if !uid.is_empty() && !seen_uids.insert(uid.to_string()) {
+                return Err(NitError::Other(format!(
+                    "повреждённый JSON-бэкап: повторяется uid заметки «{uid}»"
+                )));
+            }
+            if note.id > 0 && !seen_note_ids.insert(note.id) {
+                return Err(NitError::Other(format!(
+                    "повреждённый JSON-бэкап: повторяется номер заметки #{}",
+                    note.id
+                )));
+            }
+            normalize_tags(&note.tags)?;
+        }
+        let mut seen_thread_names: HashSet<String> = HashSet::new();
+        let mut seen_thread_ids: HashSet<i64> = HashSet::new();
+        for thread in threads {
+            let clean = clean_name(&thread.name);
+            if clean.is_empty() {
+                continue;
+            }
+            if !seen_thread_names.insert(normalize_key(&clean)) {
+                return Err(NitError::Other(format!(
+                    "повреждённый JSON-бэкап: повторяется нить «{clean}»"
+                )));
+            }
+            if thread.id > 0 && !seen_thread_ids.insert(thread.id) {
+                return Err(NitError::Other(format!(
+                    "повреждённый JSON-бэкап: повторяется номер нити #{}",
+                    thread.id
+                )));
+            }
+        }
+
+        let mut summary = ImportSummary::default();
+        self.backup_before_destructive_if_needed()?;
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM note_links", [])?;
+        tx.execute("DELETE FROM confidence_history", [])?;
+        tx.execute("DELETE FROM note_tags", [])?;
+        tx.execute("DELETE FROM notes", [])?;
+        tx.execute("DELETE FROM threads", [])?;
+        tx.execute("DELETE FROM tags", [])?;
+        tx.execute(
+            "DELETE FROM sqlite_sequence WHERE name IN ('notes','threads','tags','confidence_history')",
+            [],
+        )?;
+
+        let mut used_thread_ids: HashSet<i64> = HashSet::new();
+        for thread in threads {
+            let clean = clean_name(&thread.name);
+            if clean.is_empty() {
+                continue;
+            }
+            let key = normalize_key(&clean);
+            if thread_exists_conn(&tx, &key)? {
+                continue;
+            }
+            if thread.id > 0 && !used_thread_ids.contains(&thread.id) {
+                tx.execute(
+                    "INSERT INTO threads (id, name, name_key, summary, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        thread.id,
+                        clean,
+                        key,
+                        thread.summary.trim(),
+                        ts(thread.created_at),
+                        ts(thread.updated_at),
+                    ],
+                )?;
+                used_thread_ids.insert(thread.id);
+            } else {
+                tx.execute(
+                    "INSERT INTO threads (name, name_key, summary, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        clean,
+                        key,
+                        thread.summary.trim(),
+                        ts(thread.created_at),
+                        ts(thread.updated_at),
+                    ],
+                )?;
+            }
+            summary.threads_added += 1;
+        }
+
+        struct RestoredNote {
+            target_id: i64,
+            body: String,
+            confidence: Confidence,
+            created_at: DateTime<Utc>,
+        }
+        let mut restored: Vec<RestoredNote> = Vec::new();
+        let mut id_map: HashMap<i64, i64> = HashMap::new();
+        let mut used_ids: HashSet<i64> = HashSet::new();
+        for note in notes {
+            let body = validate_body(&note.body)?;
+            let thread_id = import_thread_id(&tx, note, &mut summary)?;
+            let project = note
+                .project
+                .as_deref()
+                .map(clean_name)
+                .filter(|s| !s.is_empty());
+            let project_key = project.as_deref().map(normalize_key);
+            let uid = if note.uid.trim().is_empty() {
+                new_uid(&tx)?
+            } else {
+                note.uid.trim().to_string()
+            };
+            let explicit_id = note.id > 0 && !used_ids.contains(&note.id);
+            let target_id = if explicit_id {
+                tx.execute(
+                    "INSERT INTO notes (id, thread_id, body, kind, project, project_key, pinned, \
+                     archived, created_at, updated_at, visits, last_visited_at, confidence, \
+                     context, why, about, uid) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    params![
+                        note.id,
+                        thread_id,
+                        body,
+                        note.kind.as_str(),
+                        project,
+                        project_key,
+                        note.pinned as i64,
+                        note.archived as i64,
+                        ts(note.created_at),
+                        ts(note.updated_at),
+                        note.visits,
+                        note.last_visited_at.map(ts),
+                        note.confidence.as_str(),
+                        note.context,
+                        note.why,
+                        note.about,
+                        uid,
+                    ],
+                )?;
+                note.id
+            } else {
+                tx.execute(
+                    "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, \
+                     archived, created_at, updated_at, visits, last_visited_at, confidence, \
+                     context, why, about, uid) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    params![
+                        thread_id,
+                        body,
+                        note.kind.as_str(),
+                        project,
+                        project_key,
+                        note.pinned as i64,
+                        note.archived as i64,
+                        ts(note.created_at),
+                        ts(note.updated_at),
+                        note.visits,
+                        note.last_visited_at.map(ts),
+                        note.confidence.as_str(),
+                        note.context,
+                        note.why,
+                        note.about,
+                        uid,
+                    ],
+                )?;
+                tx.last_insert_rowid()
+            };
+            if note.id > 0 {
+                used_ids.insert(note.id);
+                id_map.entry(note.id).or_insert(target_id);
+            }
+            let tags = normalize_tags(&note.tags)?;
+            for tag in &tags {
+                attach_tag(&tx, target_id, tag)?;
+            }
+            restored.push(RestoredNote {
+                target_id,
+                body,
+                confidence: note.confidence,
+                created_at: note.created_at,
+            });
+            summary.notes_added += 1;
+        }
+
+        let mut seq_floor: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM notes", [], |row| {
+                row.get(0)
+            })?;
+        for item in &restored {
+            for target in extract_note_links(&item.body) {
+                if !id_map.contains_key(&target) {
+                    seq_floor = seq_floor.max(target);
+                }
+            }
+            let rewritten = rewrite_link_ids(&item.body, &id_map);
+            if rewritten != item.body {
+                tx.execute(
+                    "UPDATE notes SET body = ?1 WHERE id = ?2",
+                    params![rewritten, item.target_id],
+                )?;
+            }
+            sync_links(&tx, item.target_id, &rewritten)?;
+        }
+        // Висячие ссылки на удалённые/будущие номера не должны «оживать»
+        // после следующих добавлений заметок.
+        reserve_autoincrement(&tx, "notes", seq_floor + 1)?;
+
+        let mut history_recorded: HashSet<i64> = HashSet::new();
+        for change in history {
+            let Some(target_id) = id_map.get(&change.note_id).copied() else {
+                continue;
+            };
+            let old = change.old.as_deref().map(strict_confidence).transpose()?;
+            let new = strict_confidence(&change.new)?;
+            tx.execute(
+                "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    target_id,
+                    old.map(Confidence::as_str),
+                    new.as_str(),
+                    change.changed_at
+                ],
+            )?;
+            history_recorded.insert(target_id);
+        }
+        for item in &restored {
+            if !history_recorded.contains(&item.target_id) {
+                tx.execute(
+                    "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                     VALUES (?1, NULL, ?2, ?3)",
+                    params![
+                        item.target_id,
+                        item.confidence.as_str(),
+                        ts(item.created_at)
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        self.backup_after_write();
         Ok(summary)
     }
 
@@ -530,9 +988,16 @@ impl Store {
         confidence: Confidence,
         now: DateTime<Utc>,
     ) -> Result<Note> {
-        let old = self.get_note(id)?.confidence;
-        if old != confidence {
-            let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction()?;
+        let old: String = tx
+            .query_row("SELECT confidence FROM notes WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .ok_or(NitError::NoteNotFound(id))?;
+        let old_confidence = strict_confidence(&old)?;
+        let changed = old_confidence != confidence;
+        if changed {
             tx.execute(
                 "UPDATE notes SET confidence = ?1, updated_at = ?2 WHERE id = ?3",
                 params![confidence.as_str(), ts(now), id],
@@ -542,7 +1007,9 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4)",
                 params![id, old.as_str(), confidence.as_str(), ts(now)],
             )?;
-            tx.commit()?;
+        }
+        tx.commit()?;
+        if changed {
             self.backup_after_write();
         }
         self.get_note(id)
@@ -586,56 +1053,212 @@ impl Store {
         self.get_note(id)
     }
 
-    /// Импорт/синхронизация заметок из Obsidian-vault: существующие ID обновляются
-    /// (текст, вид, уверенность, нить, проект, теги, закрепление, архив), новые — добавляются
-    /// с сохранением ID, если он свободен.
+    /// Импорт/синхронизация заметок из Obsidian-vault.
+    ///
+    /// Совпадение ищется по постоянному `uid` (для старых vault без `uid` — по `id`).
+    /// Если в frontmatter есть `sync_hash`, сравниваются три состояния: база,
+    /// выгруженный снимок и файл vault. При двусторонних изменениях или устаревшем
+    /// vault побеждает база, а заметка учитывается как конфликт (`notes_conflicts`).
+    /// Перед импортом делается страховочный снимок базы.
     pub fn import_obsidian_notes(&mut self, notes: &[Note]) -> Result<ImportSummary> {
         let mut summary = ImportSummary::default();
+        self.backup_before_destructive_if_needed()?;
         let tx = self.conn.transaction()?;
+        let mut id_map: HashMap<i64, i64> = HashMap::new();
+        let mut pending_links: Vec<(i64, String)> = Vec::new();
+
         for note in notes {
             let body = validate_body(&note.body)?;
-            let thread_id = match note.thread.as_deref() {
-                Some(name) => {
-                    let clean = clean_name(name);
-                    if clean.is_empty() {
-                        None
-                    } else {
-                        Some(ensure_thread_conn(&tx, &clean, note.created_at)?)
-                    }
-                }
-                None => None,
-            };
+            let tags = normalize_tags(&note.tags)?;
             let project = note
                 .project
                 .as_deref()
                 .map(clean_name)
                 .filter(|s| !s.is_empty());
             let project_key = project.as_deref().map(normalize_key);
-            let tags = normalize_tags(&note.tags)?;
-            let old_confidence: Option<String> = if note.id > 0 {
-                tx.query_row(
-                    "SELECT confidence FROM notes WHERE id = ?1",
-                    [note.id],
-                    |row| row.get(0),
-                )
-                .optional()?
-            } else {
-                None
-            };
-            let exists: Option<i64> = if note.id > 0 {
-                tx.query_row("SELECT id FROM notes WHERE id = ?1", [note.id], |row| {
-                    row.get(0)
-                })
-                .optional()?
-            } else {
-                None
-            };
-            let id = if exists.is_some() {
+
+            let mut existing_id: Option<i64> = None;
+            if !note.uid.trim().is_empty() {
+                existing_id = tx
+                    .query_row(
+                        "SELECT id FROM notes WHERE uid = ?1",
+                        [note.uid.trim()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+            }
+            if existing_id.is_none() && note.uid.trim().is_empty() && note.id > 0 {
+                // Legacy-vault без uid: считаем тот же id той же заметкой, только
+                // если совпадает дата создания. Чужую заметку с тем же номером
+                // не перезаписываем — добавляем как новую.
+                let by_id: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT id, created_at FROM notes WHERE id = ?1",
+                        [note.id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((id, created_at)) = by_id
+                    && parse_dt(&created_at)? == note.created_at
+                {
+                    existing_id = Some(id);
+                }
+            }
+            if existing_id.is_none() {
+                // Старый vault без uid и с чужим/сдвинутым номером: ищем ту же
+                // заметку по сигнатуре, чтобы повторный импорт не плодил дубли.
+                let dup_thread_id = match note.thread.as_deref() {
+                    Some(name) => find_thread_id_conn(&tx, name)?,
+                    None => None,
+                };
+                existing_id = find_duplicate_note(&tx, note, &body, dup_thread_id)?;
+            }
+
+            if let Some(existing_id) = existing_id {
+                if note.id > 0 {
+                    id_map.entry(note.id).or_insert(existing_id);
+                }
+                let existing = fetch_note_conn(&tx, existing_id)?
+                    .ok_or(NitError::NoteNotFound(existing_id))?;
+                let incoming_hash = note.content_hash();
+                let db_hash = existing.content_hash();
+                if incoming_hash == db_hash && !existing.uid.trim().is_empty() {
+                    // Содержимое совпадает: повторный импорт не должен ничего
+                    // переписывать (legacy-заметке без uid uid всё же назначим).
+                    summary.notes_skipped += 1;
+                    continue;
+                }
+                let can_update = match note.exported_hash.as_deref() {
+                    // С sync_hash: vault можно применять, только если база
+                    // осталась такой же, как при экспорте (иначе — двусторонний
+                    // конфликт или устаревший vault, побеждает база).
+                    Some(baseline) => db_hash == baseline,
+                    None => {
+                        if note.updated_at > existing.updated_at {
+                            true
+                        } else if note.updated_at < existing.updated_at {
+                            // База менялась после экспорта старого vault (без
+                            // sync_hash) — устаревший файл не затирает правки.
+                            false
+                        } else {
+                            // Отметка времени та же: база после экспорта не
+                            // менялась (любое изменение поднимает updated_at),
+                            // значит отличие содержимого — правка в vault.
+                            true
+                        }
+                    }
+                };
+                if !can_update {
+                    summary.notes_conflicts += 1;
+                    continue;
+                }
+
+                let thread_id = import_thread_id(&tx, note, &mut summary)?;
+                let target_uid = if existing.uid.trim().is_empty() {
+                    if note.uid.trim().is_empty() {
+                        new_uid(&tx)?
+                    } else {
+                        note.uid.trim().to_string()
+                    }
+                } else {
+                    existing.uid.clone()
+                };
+                // Если содержимое действительно изменилось, а vault не принёс
+                // более свежую отметку времени (Obsidian её не обновляет), фиксируем
+                // момент импорта: иначе устаревшая копия файла с тем же временем
+                // могла бы потом перезаписать правку.
+                let content_changed = note.content_hash() != existing.content_hash();
+                let updated_at = if content_changed && note.updated_at <= existing.updated_at {
+                    Utc::now()
+                } else {
+                    note.updated_at
+                };
                 tx.execute(
-                    "UPDATE notes SET thread_id = ?1, body = ?2, kind = ?3, project = ?4, \
-                     project_key = ?5, pinned = ?6, archived = ?7, created_at = ?8, \
-                     updated_at = ?9, confidence = ?10, context = ?11, why = ?12, about = ?13 \
-                     WHERE id = ?14",
+                    "UPDATE notes SET uid = ?1, thread_id = ?2, body = ?3, kind = ?4, \
+                     project = ?5, project_key = ?6, pinned = ?7, archived = ?8, \
+                     created_at = ?9, updated_at = ?10, confidence = ?11, context = ?12, \
+                     why = ?13, about = ?14 WHERE id = ?15",
+                    params![
+                        target_uid,
+                        thread_id,
+                        body,
+                        note.kind.as_str(),
+                        project,
+                        project_key,
+                        note.pinned as i64,
+                        note.archived as i64,
+                        ts(note.created_at),
+                        ts(updated_at),
+                        note.confidence.as_str(),
+                        note.context,
+                        note.why,
+                        note.about,
+                        existing_id,
+                    ],
+                )?;
+                tx.execute("DELETE FROM note_tags WHERE note_id = ?1", [existing_id])?;
+                for tag in &tags {
+                    attach_tag(&tx, existing_id, tag)?;
+                }
+                cleanup_tags(&tx)?;
+                if existing.confidence != note.confidence {
+                    tx.execute(
+                        "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            existing_id,
+                            existing.confidence.as_str(),
+                            note.confidence.as_str(),
+                            ts(updated_at)
+                        ],
+                    )?;
+                }
+                pending_links.push((existing_id, body));
+                summary.notes_updated += 1;
+                continue;
+            }
+
+            // Новая для этой базы заметка.
+            let thread_id = import_thread_id(&tx, note, &mut summary)?;
+            let uid = if note.uid.trim().is_empty() {
+                new_uid(&tx)?
+            } else {
+                note.uid.trim().to_string()
+            };
+            let explicit_id = note.id > 0 && !note_id_exists(&tx, note.id)?;
+            let target_id = if explicit_id {
+                tx.execute(
+                    "INSERT INTO notes (id, thread_id, body, kind, project, project_key, pinned, \
+                     archived, created_at, updated_at, visits, last_visited_at, confidence, \
+                     context, why, about, uid) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    params![
+                        note.id,
+                        thread_id,
+                        body,
+                        note.kind.as_str(),
+                        project,
+                        project_key,
+                        note.pinned as i64,
+                        note.archived as i64,
+                        ts(note.created_at),
+                        ts(note.updated_at),
+                        note.visits,
+                        note.last_visited_at.map(ts),
+                        note.confidence.as_str(),
+                        note.context,
+                        note.why,
+                        note.about,
+                        uid,
+                    ],
+                )?;
+                note.id
+            } else {
+                tx.execute(
+                    "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, \
+                     archived, created_at, updated_at, visits, last_visited_at, confidence, \
+                     context, why, about, uid) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                     params![
                         thread_id,
                         body,
@@ -646,102 +1269,43 @@ impl Store {
                         note.archived as i64,
                         ts(note.created_at),
                         ts(note.updated_at),
+                        note.visits,
+                        note.last_visited_at.map(ts),
                         note.confidence.as_str(),
                         note.context,
                         note.why,
                         note.about,
-                        note.id,
+                        uid,
                     ],
                 )?;
-                tx.execute("DELETE FROM note_tags WHERE note_id = ?1", [note.id])?;
-                note.id
-            } else {
-                if note.id > 0 {
-                    tx.execute(
-                        "INSERT INTO notes (id, thread_id, body, kind, project, project_key, pinned, \
-                         archived, created_at, updated_at, visits, last_visited_at, confidence, \
-                         context, why, about) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                        params![
-                            note.id,
-                            thread_id,
-                            body,
-                            note.kind.as_str(),
-                            project,
-                            project_key,
-                            note.pinned as i64,
-                            note.archived as i64,
-                            ts(note.created_at),
-                            ts(note.updated_at),
-                            note.visits,
-                            note.last_visited_at.map(ts),
-                            note.confidence.as_str(),
-                            note.context,
-                            note.why,
-                            note.about,
-                        ],
-                    )?;
-                    summary.notes_added += 1;
-                    note.id
-                } else {
-                    tx.execute(
-                        "INSERT INTO notes (thread_id, body, kind, project, project_key, pinned, \
-                         archived, created_at, updated_at, visits, last_visited_at, confidence, \
-                         context, why, about) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                        params![
-                            thread_id,
-                            body,
-                            note.kind.as_str(),
-                            project,
-                            project_key,
-                            note.pinned as i64,
-                            note.archived as i64,
-                            ts(note.created_at),
-                            ts(note.updated_at),
-                            note.visits,
-                            note.last_visited_at.map(ts),
-                            note.confidence.as_str(),
-                            note.context,
-                            note.why,
-                            note.about,
-                        ],
-                    )?;
-                    summary.notes_added += 1;
-                    tx.last_insert_rowid()
-                }
+                tx.last_insert_rowid()
             };
-            if exists.is_some() {
-                summary.notes_updated += 1;
-                if let Some(old) = old_confidence
-                    && old != note.confidence.as_str()
-                {
-                    tx.execute(
-                        "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![
-                            id,
-                            old,
-                            note.confidence.as_str(),
-                            ts(note.updated_at)
-                        ],
-                    )?;
-                }
-            } else {
+            if note.id > 0 {
+                id_map.entry(note.id).or_insert(target_id);
+            }
+            tx.execute(
+                "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                 VALUES (?1, NULL, ?2, ?3)",
+                params![target_id, note.confidence.as_str(), ts(note.created_at)],
+            )?;
+            for tag in &tags {
+                attach_tag(&tx, target_id, tag)?;
+            }
+            pending_links.push((target_id, body));
+            summary.notes_added += 1;
+        }
+
+        for (target_id, body) in pending_links {
+            let rewritten = rewrite_link_ids(&body, &id_map);
+            if rewritten != body {
                 tx.execute(
-                    "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
-                     VALUES (?1, NULL, ?2, ?3)",
-                    params![id, note.confidence.as_str(), ts(note.created_at)],
+                    "UPDATE notes SET body = ?1 WHERE id = ?2",
+                    params![rewritten, target_id],
                 )?;
             }
-            for tag in &tags {
-                attach_tag(&tx, id, tag)?;
-            }
-            if exists.is_some() {
-                cleanup_tags(&tx)?;
-            }
-            sync_links(&tx, id, &body)?;
+            sync_links(&tx, target_id, &rewritten)?;
         }
+
         tx.commit()?;
         if summary.notes_added > 0 || summary.notes_updated > 0 || summary.threads_added > 0 {
             self.backup_after_write();
@@ -750,7 +1314,17 @@ impl Store {
     }
 
     /// Удалить заметку навсегда. Осиротевшие теги вычищаются.
+    /// Входящие ссылки из других заметок сохраняются как висячие (`[[#ID]]`),
+    /// чтобы не терять историю связей; перед удалением делается страховочный снимок.
     pub fn delete_note(&mut self, id: i64) -> Result<()> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row("SELECT id FROM notes WHERE id = ?1", [id], |row| row.get(0))
+            .optional()?;
+        if exists.is_none() {
+            return Err(NitError::NoteNotFound(id));
+        }
+        self.backup_before_destructive();
         let tx = self.conn.transaction()?;
         let thread_id: Option<Option<i64>> = tx
             .query_row("SELECT thread_id FROM notes WHERE id = ?1", [id], |row| {
@@ -760,10 +1334,10 @@ impl Store {
         let Some(thread_id) = thread_id else {
             return Err(NitError::NoteNotFound(id));
         };
+        // Исходящие ссылки удалятся каскадом по from_note_id; входящие строки
+        // note_links(to_note_id = id) принадлежат другим заметкам и остаются
+        // висячими ссылками, как и ссылки на ещё не созданную заметку.
         tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
-        // Исходящие ссылки удалились каскадом; входящие на удалённую заметку
-        // убираем явно, чтобы в индексе не оставалось мусора.
-        tx.execute("DELETE FROM note_links WHERE to_note_id = ?1", [id])?;
         cleanup_tags(&tx)?;
         if let Some(tid) = thread_id {
             touch_thread(&tx, tid, Utc::now())?;
@@ -775,10 +1349,13 @@ impl Store {
 
     /// Перенести заметку в нить (`Some(name)`, создаётся при отсутствии) или в инбокс (`None`).
     pub fn move_note(&mut self, id: i64, thread: Option<&str>, now: DateTime<Utc>) -> Result<Note> {
-        let note = self.get_note(id)?;
-        let old_thread = note.thread_id;
-
         let tx = self.conn.transaction()?;
+        let old_thread: Option<i64> = tx
+            .query_row("SELECT thread_id FROM notes WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .ok_or(NitError::NoteNotFound(id))?;
         let new_thread = match thread {
             Some(name) => Some(ensure_thread_conn(&tx, name, now)?),
             None => None,
@@ -798,14 +1375,6 @@ impl Store {
         tx.commit()?;
         self.backup_after_write();
         self.get_note(id)
-    }
-
-    fn bump_thread_of_note(&self, note_id: i64, now: DateTime<Utc>) -> Result<()> {
-        self.conn.execute(
-            "UPDATE threads SET updated_at = ?1 WHERE id = (SELECT thread_id FROM notes WHERE id = ?2)",
-            params![ts(now), note_id],
-        )?;
-        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -891,15 +1460,37 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    fn load_tags(&self, note_id: i64) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT tg.name FROM tags tg \
-             JOIN note_tags nt ON nt.tag_id = tg.id \
-             WHERE nt.note_id = ?1 \
-             ORDER BY tg.name_key ASC",
-        )?;
-        let rows = stmt.query_map([note_id], |row| row.get::<_, String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    fn attach_tags_batch(&self, notes: &mut [Note]) -> Result<()> {
+        if notes.is_empty() {
+            return Ok(());
+        }
+        // Ограничиваем размер запроса: SQLite имеет лимит на число параметров.
+        const CHUNK: usize = 500;
+        let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+        for chunk in notes.chunks(CHUNK) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT nt.note_id, tg.name FROM note_tags nt \
+                 JOIN tags tg ON tg.id = nt.tag_id \
+                 WHERE nt.note_id IN ({placeholders}) \
+                 ORDER BY nt.note_id ASC, tg.name_key ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let ids: Vec<i64> = chunk.iter().map(|n| n.id).collect();
+            let rows = stmt.query_map(params_from_iter(ids.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, name) = row?;
+                map.entry(id).or_default().push(name);
+            }
+        }
+        for note in notes {
+            note.tags = map.remove(&note.id).unwrap_or_default();
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -942,10 +1533,9 @@ impl Store {
         let rows = stmt.query_map([id], note_from_row)?;
         let mut notes = Vec::new();
         for row in rows {
-            let mut note = row?;
-            note.tags = self.load_tags(note.id)?;
-            notes.push(note);
+            notes.push(row?);
         }
+        self.attach_tags_batch(&mut notes)?;
         Ok(notes)
     }
 
@@ -965,15 +1555,17 @@ impl Store {
             return Err(NitError::EmptyThreadName);
         }
         let key = normalize_key(&clean);
-        if self.thread_exists(&key)? {
+        let summary = summary.trim();
+        let tx = self.conn.transaction()?;
+        if thread_exists_conn(&tx, &key)? {
             return Err(NitError::ThreadExists(clean));
         }
-        let summary = summary.trim();
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO threads (name, name_key, summary, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
             params![clean, key, summary, ts(now)],
         )?;
-        let id = self.conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
         self.backup_after_write();
         self.thread_by_id(id)
     }
@@ -994,16 +1586,6 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| NitError::ThreadNotFound(format!("#{id}")))
-    }
-
-    fn thread_exists(&self, key: &str) -> Result<bool> {
-        let found: Option<i64> = self
-            .conn
-            .query_row("SELECT id FROM threads WHERE name_key = ?1", [key], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        Ok(found.is_some())
     }
 
     fn resolve_thread_id(&self, key: &str) -> Result<Option<i64>> {
@@ -1115,17 +1697,21 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
             let note = note_from_row(row)?;
-            let snip: String = row.get(16)?;
+            let snip: String = row.get(17)?;
             Ok((note, snip))
         })?;
         let mut hits = Vec::new();
         for row in rows {
-            let (mut note, snip) = row?;
-            note.tags = self.load_tags(note.id)?;
+            let (note, snip) = row?;
             hits.push(SearchHit {
                 note,
                 snippet: crate::format::collapse_ws(&snip),
             });
+        }
+        let mut notes: Vec<Note> = hits.iter().map(|hit| hit.note.clone()).collect();
+        self.attach_tags_batch(&mut notes)?;
+        for (hit, note) in hits.iter_mut().zip(notes) {
+            hit.note.tags = note.tags;
         }
         Ok(hits)
     }
@@ -1232,10 +1818,9 @@ impl Store {
         let rows = stmt.query_map([], note_from_row)?;
         let mut notes = Vec::new();
         for row in rows {
-            let mut note = row?;
-            note.tags = self.load_tags(note.id)?;
-            notes.push(note);
+            notes.push(row?);
         }
+        self.attach_tags_batch(&mut notes)?;
         Ok(notes)
     }
 
@@ -1413,6 +1998,7 @@ fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
     let confidence_str: String = row.get(12)?;
     Ok(Note {
         id: row.get(0)?,
+        uid: row.get(16)?,
         body: row.get(1)?,
         kind: parse_kind(&kind_str)?,
         thread_id: row.get(3)?,
@@ -1425,13 +2011,312 @@ fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
         updated_at,
         visits: row.get(10)?,
         last_visited_at: last_visited.as_deref().map(parse_dt).transpose()?,
-        confidence: confidence_str
-            .parse::<Confidence>()
-            .unwrap_or(Confidence::Fact),
+        confidence: parse_confidence_sql(&confidence_str)?,
         context: row.get(13)?,
         why: row.get(14)?,
         about: row.get(15)?,
+        exported_hash: None,
     })
+}
+
+fn strict_confidence(s: &str) -> Result<Confidence> {
+    s.parse::<Confidence>().map_err(|_| {
+        NitError::Other(format!(
+            "повреждённые данные: неизвестная уверенность «{s}» (допустимо: fact, hypothesis, observation)"
+        ))
+    })
+}
+
+/// Проверить журнал уверенности до записи: значения должны быть известны.
+fn validate_history(history: &[ConfidenceChange]) -> Result<()> {
+    for change in history {
+        if let Some(old) = change.old.as_deref() {
+            strict_confidence(old)?;
+        }
+        strict_confidence(&change.new)?;
+    }
+    Ok(())
+}
+
+fn find_thread_id_conn(conn: &Connection, name: &str) -> Result<Option<i64>> {
+    let clean = clean_name(name);
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let key = normalize_key(&clean);
+    Ok(conn
+        .query_row(
+            "SELECT id FROM threads WHERE name_key = ?1",
+            [&key],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?)
+}
+
+fn parse_confidence_sql(s: &str) -> rusqlite::Result<Confidence> {
+    strict_confidence(s).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                err.to_string(),
+            )),
+        )
+    })
+}
+
+fn new_uid(conn: &Connection) -> Result<String> {
+    for _ in 0..16 {
+        let uid: String =
+            conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+        if !note_uid_exists(conn, &uid)? {
+            return Ok(uid);
+        }
+    }
+    Err(NitError::Other(
+        "не удалось сгенерировать уникальный uid заметки".into(),
+    ))
+}
+
+fn note_uid_exists(conn: &Connection, uid: &str) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row("SELECT id FROM notes WHERE uid = ?1", [uid], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn note_id_exists(conn: &Connection, id: i64) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row("SELECT id FROM notes WHERE id = ?1", [id], |row| row.get(0))
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn thread_exists_conn(conn: &Connection, key: &str) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row("SELECT id FROM threads WHERE name_key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn bump_thread_of_note(conn: &Connection, note_id: i64, now: DateTime<Utc>) -> Result<()> {
+    conn.execute(
+        "UPDATE threads SET updated_at = ?1 WHERE id = (SELECT thread_id FROM notes WHERE id = ?2)",
+        params![ts(now), note_id],
+    )?;
+    Ok(())
+}
+
+fn fetch_note_conn(conn: &Connection, id: i64) -> Result<Option<Note>> {
+    let mut note = conn
+        .query_row(
+            &format!("{NOTE_SELECT} WHERE n.id = ?1"),
+            [id],
+            note_from_row,
+        )
+        .optional()?;
+    if let Some(ref mut note) = note {
+        note.tags = load_tags_conn(conn, note.id)?;
+    }
+    Ok(note)
+}
+
+fn load_tags_conn(conn: &Connection, note_id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT tg.name FROM tags tg \
+         JOIN note_tags nt ON nt.tag_id = tg.id \
+         WHERE nt.note_id = ?1 \
+         ORDER BY tg.name_key ASC",
+    )?;
+    let rows = stmt.query_map([note_id], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn import_thread_id(
+    conn: &Connection,
+    note: &Note,
+    summary: &mut ImportSummary,
+) -> Result<Option<i64>> {
+    let Some(name) = note.thread.as_deref() else {
+        return Ok(None);
+    };
+    let clean = clean_name(name);
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let key = normalize_key(&clean);
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM threads WHERE name_key = ?1",
+            [&key],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Ok(Some(id));
+    }
+    conn.execute(
+        "INSERT INTO threads (name, name_key, summary, created_at, updated_at) \
+         VALUES (?1, ?2, '', ?3, ?3)",
+        params![clean, key, ts(note.created_at)],
+    )?;
+    summary.threads_added += 1;
+    Ok(Some(conn.last_insert_rowid()))
+}
+
+/// Подставить/заменить числовые ID в ссылках `[[#ID]]` и `[[#ID|отношение]]`.
+fn map_link_ids(body: &str, map: impl Fn(i64) -> Option<String>) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some((end, id, id_start, id_end)) = typed_link_at(body, i)
+        {
+            if let Some(replacement) = map(id) {
+                out.push_str(&body[last..id_start]);
+                out.push_str(&replacement);
+                last = id_end;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&body[last..]);
+    out
+}
+
+fn typed_link_at(body: &str, i: usize) -> Option<(usize, i64, usize, usize)> {
+    let bytes = body.as_bytes();
+    if i + 1 >= bytes.len() || bytes[i] != b'[' || bytes[i + 1] != b'[' {
+        return None;
+    }
+    let mut j = i + 2;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'#' {
+        return None;
+    }
+    j += 1;
+    let start = j;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == start {
+        return None;
+    }
+    let id: i64 = body[start..j].parse().ok().filter(|id| *id > 0)?;
+    let mut k = j;
+    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    if k + 1 < bytes.len() && bytes[k] == b']' && bytes[k + 1] == b']' {
+        return Some((k + 2, id, start, j));
+    }
+    if k < bytes.len() && bytes[k] == b'|' {
+        let mut m = k + 1;
+        while m + 1 < bytes.len() && !(bytes[m] == b']' && bytes[m + 1] == b']') {
+            m += 1;
+        }
+        if m + 1 < bytes.len() && bytes[m] == b']' && bytes[m + 1] == b']' {
+            return Some((m + 2, id, start, j));
+        }
+    }
+    None
+}
+
+fn rewrite_link_ids(body: &str, ids: &HashMap<i64, i64>) -> String {
+    map_link_ids(body, |id| {
+        ids.get(&id)
+            .copied()
+            .filter(|new_id| *new_id > 0 && *new_id != id)
+            .map(|new_id| new_id.to_string())
+    })
+}
+
+/// Текст с обезличенными номерами ссылок — для сравнения дублей при импорте.
+fn normalize_link_ids(body: &str) -> String {
+    map_link_ids(body, |id| (id != 0).then(|| "0".to_string()))
+}
+
+fn find_duplicate_note(
+    conn: &Connection,
+    note: &Note,
+    body: &str,
+    thread_id: Option<i64>,
+) -> Result<Option<i64>> {
+    let uid = note.uid.trim();
+    if !uid.is_empty()
+        && let Some(id) = conn
+            .query_row("SELECT id FROM notes WHERE uid = ?1", [uid], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?
+    {
+        return Ok(Some(id));
+    }
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM notes WHERE body = ?1 AND kind = ?2 AND created_at = ?3 \
+             AND thread_id IS ?4",
+            params![body, note.kind.as_str(), ts(note.created_at), thread_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Ok(Some(id));
+    }
+    let normalized = normalize_link_ids(body);
+    let mut stmt = conn.prepare(
+        "SELECT id, body FROM notes WHERE kind = ?1 AND created_at = ?2 AND thread_id IS ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![note.kind.as_str(), ts(note.created_at), thread_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    for row in rows {
+        let (id, stored_body) = row?;
+        if normalize_link_ids(&stored_body) == normalized {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+fn reserve_autoincrement(conn: &Connection, table: &str, min_next: i64) -> Result<()> {
+    let target = min_next - 1;
+    let current: Option<i64> = conn
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match current {
+        Some(seq) => {
+            if seq < target {
+                conn.execute(
+                    "UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2",
+                    params![target, table],
+                )?;
+            }
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+                params![table, target],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
@@ -2340,14 +3225,21 @@ mod tests {
         assert!(store.outgoing_links(n2.id).unwrap().is_empty());
         assert!(store.incoming_links(n3.id).unwrap().is_empty());
 
-        // Удаление цели убирает входящие ссылки; удаление источника — исходящие.
+        // Удаление цели сохраняет входящие ссылки как висячие: текст `[[#3]]`
+        // остаётся, поэтому связи не должны молча исчезать из индекса.
         let n4 = store
             .add_note(&NewNote::new("Ещё одна ссылка на [[#3]]"), at(25, 12))
             .unwrap();
         assert_eq!(store.incoming_links(n3.id).unwrap().len(), 1);
         store.delete_note(n3.id).unwrap();
         assert!(store.outgoing_links(n2.id).unwrap().is_empty());
-        assert!(store.outgoing_links(n4.id).unwrap().is_empty());
+        let outgoing4 = store.outgoing_links(n4.id).unwrap();
+        assert_eq!(outgoing4.len(), 1);
+        assert_eq!(outgoing4[0].id, 3);
+        assert!(outgoing4[0].note.is_none());
+        // Удаление источника убирает его исходящие ссылки каскадом.
+        store.delete_note(n4.id).unwrap();
+        assert!(store.outgoing_links(n4.id).is_err());
         let link_rows: i64 = store
             .conn
             .query_row("SELECT COUNT(*) FROM note_links", [], |row| row.get(0))
@@ -2394,9 +3286,10 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, SCHEMA_VERSION);
         let old = store.get_note(1).unwrap();
         assert_eq!(old.confidence, Confidence::Fact);
+        assert!(!old.uid.is_empty(), "миграция v6 должна заполнить uid");
         assert!(old.context.is_none() && old.why.is_none() && old.about.is_none());
         let outgoing = store.outgoing_links(2).unwrap();
         assert_eq!(
@@ -2411,6 +3304,52 @@ mod tests {
             vec![2]
         );
         assert!(store.outgoing_links(3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_with_backup_takes_safety_snapshot_before_upgrading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nit.db");
+        let backups = dir.path().join("backups");
+        let now = ts(at(27, 10));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO notes (id, body, kind, created_at, updated_at) \
+                 VALUES (1, 'Старая заметка', 'thought', ?1, ?1)",
+                [&now],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open_with_backup(&path, Some(&backups)).unwrap();
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(store.get_note(1).unwrap().body, "Старая заметка");
+
+        let snapshots: Vec<_> = std::fs::read_dir(&backups)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                name.starts_with("nit-") && name.ends_with(".db")
+            })
+            .collect();
+        assert_eq!(snapshots.len(), 1, "{snapshots:?}");
+        let snapshot = Connection::open(&snapshots[0]).unwrap();
+        let old_version: i64 = snapshot
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(old_version, 1);
+        let old_body: String = snapshot
+            .query_row("SELECT body FROM notes WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(old_body, "Старая заметка");
     }
 
     #[test]
@@ -2437,5 +3376,377 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(store.list_notes(&NoteFilter::active()).unwrap().len(), 1);
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("wal"), "journal_mode={mode}");
+    }
+
+    #[test]
+    fn restore_export_preserves_identity_history_and_links() {
+        let mut src = Store::open_in_memory().unwrap();
+        src.create_thread("Память", "Линия", at(25, 9)).unwrap();
+        let n1 = src
+            .add_note(
+                &NewNote::new("Первая [[#2]]")
+                    .thread("Память")
+                    .tags(["память"])
+                    .confidence(Confidence::Hypothesis),
+                at(25, 10),
+            )
+            .unwrap();
+        let n2 = src
+            .add_note(
+                &NewNote::new("Вторая [[#1|подтверждает]] и [[#99]]").thread("Память"),
+                at(26, 10),
+            )
+            .unwrap();
+        let n3 = src
+            .add_note(&NewNote::new("Временная"), at(26, 11))
+            .unwrap();
+        src.delete_note(n3.id).unwrap();
+        src.mark_visited(n1.id, at(26, 12)).unwrap();
+        src.set_confidence(n1.id, Confidence::Observation, at(27, 10))
+            .unwrap();
+        src.set_archived(n2.id, true, at(27, 11)).unwrap();
+        let exported = crate::export::build_json_export(&src, at(27, 15)).unwrap();
+        assert_eq!(exported.notes.len(), 2);
+        assert_eq!(exported.confidence_history.len(), 3);
+
+        let mut dst = Store::open_in_memory().unwrap();
+        dst.add_note(&NewNote::new("Чужая"), at(20, 10)).unwrap();
+        let summary = dst
+            .restore_export(
+                &exported.threads,
+                &exported.notes,
+                &exported.confidence_history,
+            )
+            .unwrap();
+        assert_eq!(summary.notes_added, 2);
+        assert!(dst.get_note(3).is_err());
+        let r1 = dst.get_note(1).unwrap();
+        assert_eq!(r1.uid, n1.uid);
+        assert_eq!(r1.body, "Первая [[#2]]");
+        assert_eq!(r1.tags, vec!["память"]);
+        assert_eq!(r1.visits, 1);
+        assert_eq!(r1.last_visited_at, Some(at(26, 12)));
+        assert_eq!(r1.confidence, Confidence::Observation);
+        let r2 = dst.get_note(2).unwrap();
+        assert_eq!(r2.uid, n2.uid);
+        assert!(r2.archived);
+        let links = dst.outgoing_links(2).unwrap();
+        assert_eq!(
+            links.iter().map(|link| link.id).collect::<Vec<_>>(),
+            vec![1, 99]
+        );
+        assert_eq!(links[0].relation.as_deref(), Some("подтверждает"));
+        assert_eq!(dst.incoming_links(1).unwrap()[0].id, 2);
+        assert_eq!(
+            dst.confidence_history().unwrap(),
+            exported.confidence_history
+        );
+        // Висячая ссылка на #99 не должна «оживать» при следующем добавлении.
+        let next = dst.add_note(&NewNote::new("Новая"), at(28, 10)).unwrap();
+        assert!(next.id >= 100, "id={}", next.id);
+    }
+
+    #[test]
+    fn restore_rejects_corrupt_backup_without_touching_db() {
+        let mut src = Store::open_in_memory().unwrap();
+        src.add_note(&NewNote::new("Живая"), at(25, 10)).unwrap();
+        let exported = crate::export::build_json_export(&src, at(27, 15)).unwrap();
+
+        let mut dst = Store::open_in_memory().unwrap();
+        dst.add_note(&NewNote::new("Не трогать"), at(26, 10))
+            .unwrap();
+
+        // Повтор uid.
+        let mut dup_uid = exported.notes.clone();
+        let mut clone = dup_uid[0].clone();
+        clone.id = 2;
+        dup_uid.push(clone);
+        let err = dst
+            .restore_export(&exported.threads, &dup_uid, &exported.confidence_history)
+            .unwrap_err();
+        assert!(err.to_string().contains("uid"), "{err}");
+
+        // Повтор номера.
+        let mut dup_id = exported.notes.clone();
+        let mut clone = dup_id[0].clone();
+        clone.uid = "another-uid".into();
+        dup_id.push(clone);
+        let err = dst
+            .restore_export(&exported.threads, &dup_id, &exported.confidence_history)
+            .unwrap_err();
+        assert!(err.to_string().contains("номер заметки"), "{err}");
+
+        // Неизвестная уверенность в журнале.
+        let bad_history = vec![ConfidenceChange {
+            note_id: 1,
+            old: None,
+            new: "maybe".into(),
+            changed_at: "2026-12-27T15:00:00Z".into(),
+        }];
+        let err = dst
+            .restore_export(&exported.threads, &exported.notes, &bad_history)
+            .unwrap_err();
+        assert!(err.to_string().contains("неизвестная уверенность"), "{err}");
+
+        // Пустое тело.
+        let mut empty_body = exported.notes.clone();
+        empty_body[0].body = "   ".into();
+        let err = dst
+            .restore_export(&exported.threads, &empty_body, &exported.confidence_history)
+            .unwrap_err();
+        assert!(matches!(err, NitError::EmptyNote));
+
+        // База не изменилась после всех неудачных попыток.
+        let notes = dst.list_notes(&NoteFilter::all()).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, "Не трогать");
+    }
+
+    #[test]
+    fn import_merge_rewrites_links_and_reserves_dangling_ids() {
+        let mut src = Store::open_in_memory().unwrap();
+        let s1 = src
+            .add_note(&NewNote::new("Первая").tags(["a"]), at(25, 10))
+            .unwrap();
+        let s2 = src
+            .add_note(
+                &NewNote::new("Ссылка на [[#1]], на [[#3]] и [[#99]]"),
+                at(26, 10),
+            )
+            .unwrap();
+        let s3 = src.add_note(&NewNote::new("Третья"), at(26, 11)).unwrap();
+        src.set_confidence(s2.id, Confidence::Observation, at(27, 10))
+            .unwrap();
+        let exported = crate::export::build_json_export(&src, at(27, 15)).unwrap();
+        assert_eq!(exported.confidence_history.len(), 4);
+
+        let mut dst = Store::open_in_memory().unwrap();
+        dst.add_note(&NewNote::new("Чужая заметка"), at(20, 10))
+            .unwrap();
+        let summary = dst
+            .import_export_with_history(
+                &exported.threads,
+                &exported.notes,
+                &exported.confidence_history,
+            )
+            .unwrap();
+        assert_eq!(summary.notes_added, 3);
+        assert_eq!(summary.notes_skipped, 0);
+        // Чужая заметка не тронута и не перезаписана.
+        assert_eq!(dst.get_note(1).unwrap().body, "Чужая заметка");
+        let r1 = dst.get_note(2).unwrap();
+        assert_eq!(r1.body, "Первая");
+        assert_eq!(r1.uid, s1.uid);
+        assert_eq!(r1.tags, vec!["a"]);
+        let r2 = dst.get_note(3).unwrap();
+        assert_eq!(r2.uid, s2.uid);
+        assert_eq!(r2.body, "Ссылка на [[#2]], на [[#4]] и [[#99]]");
+        let r3 = dst.get_note(4).unwrap();
+        assert_eq!(r3.uid, s3.uid);
+        let links = dst.outgoing_links(3).unwrap();
+        assert_eq!(
+            links.iter().map(|link| link.id).collect::<Vec<_>>(),
+            vec![2, 4, 99]
+        );
+        assert!(links[0].note.is_some());
+        assert!(links[1].note.is_some());
+        assert!(links[2].note.is_none());
+        let hist = dst.confidence_history().unwrap();
+        // 1 запись у «Чужой заметки» + 4 импортированные.
+        assert_eq!(hist.len(), 5);
+        assert_eq!(
+            hist.iter().filter(|h| h.note_id != 1).count(),
+            4,
+            "{hist:?}"
+        );
+        assert!(
+            hist.iter()
+                .any(|h| h.note_id == 3 && h.new == "observation")
+        );
+        // Номера зарезервированы: следующий INSERT не занимает #99.
+        let next = dst.add_note(&NewNote::new("Новая"), at(28, 10)).unwrap();
+        assert!(next.id >= 100, "id={}", next.id);
+
+        // Повторный импорт идемпотентен.
+        let again = dst
+            .import_export_with_history(
+                &exported.threads,
+                &exported.notes,
+                &exported.confidence_history,
+            )
+            .unwrap();
+        assert_eq!(again.notes_added, 0);
+        assert_eq!(again.notes_skipped, 3);
+        assert_eq!(again.threads_added, 0);
+        assert_eq!(
+            dst.get_note(3).unwrap().body,
+            "Ссылка на [[#2]], на [[#4]] и [[#99]]"
+        );
+        assert_eq!(dst.list_notes(&NoteFilter::all()).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn import_v1_without_uids_generates_them_and_history() {
+        let mut src = Store::open_in_memory().unwrap();
+        src.add_note(&NewNote::new("Первая"), at(25, 10)).unwrap();
+        src.add_note(&NewNote::new("Вторая [[#1]]"), at(26, 10))
+            .unwrap();
+        let threads: Vec<Thread> = src
+            .list_threads()
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.thread)
+            .collect();
+        let mut notes = src.list_notes(&NoteFilter::all()).unwrap();
+        for note in &mut notes {
+            note.uid.clear();
+        }
+        let mut dst = Store::open_in_memory().unwrap();
+        let summary = dst.import_export(&threads, &notes).unwrap();
+        assert_eq!(summary.notes_added, 2);
+        let restored = dst.list_notes(&NoteFilter::all()).unwrap();
+        assert!(restored.iter().all(|n| !n.uid.is_empty()));
+        assert_eq!(dst.get_note(2).unwrap().body, "Вторая [[#1]]");
+        assert_eq!(dst.incoming_links(1).unwrap()[0].id, 2);
+        assert_eq!(dst.confidence_history().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn obsidian_import_protects_db_and_applies_one_sided_edits() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_thread("Память", "", at(25, 9)).unwrap();
+        let n1 = store
+            .add_note(&NewNote::new("Исходная мысль").thread("Память"), at(25, 10))
+            .unwrap();
+        store
+            .add_note(&NewNote::new("Ссылка [[#1]]"), at(26, 10))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        crate::export::export_obsidian(&store, &vault, at(27, 15)).unwrap();
+        let original = crate::export::parse_obsidian_vault(&vault, at(27, 16)).unwrap();
+        assert_eq!(original.len(), 2);
+        let p1 = original.iter().find(|n| n.id == 1).unwrap();
+        assert_eq!(p1.uid, n1.uid);
+        assert_eq!(
+            p1.exported_hash.as_deref(),
+            Some(n1.content_hash().as_str())
+        );
+
+        // 1. База изменена после экспорта, vault не трогали -> база побеждает.
+        store.update_body(1, "Правка в базе", at(27, 16)).unwrap();
+        let summary = store.import_obsidian_notes(&original).unwrap();
+        assert_eq!(summary.notes_conflicts, 1);
+        assert_eq!(store.get_note(1).unwrap().body, "Правка в базе");
+        assert_eq!(store.get_note(2).unwrap().body, "Ссылка [[#1]]");
+
+        // 2. Изменены и база, и vault -> конфликт, база побеждает.
+        let mut both = original.clone();
+        both.iter_mut().find(|n| n.id == 1).unwrap().body = "Правка в vault".into();
+        let summary = store.import_obsidian_notes(&both).unwrap();
+        assert_eq!(summary.notes_conflicts, 1);
+        assert_eq!(store.get_note(1).unwrap().body, "Правка в базе");
+
+        // 3. Свежий экспорт, правим только vault -> правка применяется.
+        let vault2 = dir.path().join("vault2");
+        crate::export::export_obsidian(&store, &vault2, at(27, 17)).unwrap();
+        let mut fresh = crate::export::parse_obsidian_vault(&vault2, at(27, 18)).unwrap();
+        let stale = fresh.clone();
+        fresh.iter_mut().find(|n| n.id == 1).unwrap().body = "Правка в vault".into();
+        let updated_before = store.get_note(1).unwrap().updated_at;
+        let summary = store.import_obsidian_notes(&fresh).unwrap();
+        assert_eq!(summary.notes_updated, 1);
+        assert_eq!(summary.notes_skipped, 1);
+        assert_eq!(summary.notes_conflicts, 0);
+        let n = store.get_note(1).unwrap();
+        assert_eq!(n.body, "Правка в vault");
+        assert!(n.updated_at > updated_before);
+
+        // Повторный импорт того же изменённого файла — уже без обновлений и конфликтов.
+        let again = store.import_obsidian_notes(&fresh).unwrap();
+        assert_eq!(again.notes_updated, 0);
+        assert_eq!(again.notes_skipped, 2);
+        assert_eq!(again.notes_conflicts, 0);
+
+        // 4. После применённой правки старый файл vault уже не откатывает базу.
+        let summary = store.import_obsidian_notes(&stale).unwrap();
+        assert_eq!(summary.notes_conflicts, 1);
+        assert_eq!(store.get_note(1).unwrap().body, "Правка в vault");
+
+        // 5. Чужой vault с тем же id не затирает заметку базы, а добавляет свою;
+        //    ссылки внутри импортированных заметок переписываются на новые номера.
+        let mut foreign = Store::open_in_memory().unwrap();
+        foreign
+            .add_note(&NewNote::new("Чужая заметка"), at(20, 10))
+            .unwrap();
+        let summary = foreign.import_obsidian_notes(&stale).unwrap();
+        assert_eq!(summary.notes_conflicts, 0);
+        assert_eq!(summary.notes_added, 2);
+        assert_eq!(foreign.get_note(1).unwrap().body, "Чужая заметка");
+        assert_eq!(foreign.get_note(2).unwrap().body, "Правка в базе");
+        assert_eq!(foreign.get_note(3).unwrap().body, "Ссылка [[#2]]");
+    }
+
+    #[test]
+    fn obsidian_legacy_vault_without_uid_is_synced_without_duplicates() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_note(&NewNote::new("Мысль").thread("Т"), at(25, 10))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        crate::export::export_obsidian(&store, &vault, at(27, 15)).unwrap();
+        let mut legacy = crate::export::parse_obsidian_vault(&vault, at(27, 16)).unwrap();
+        for note in &mut legacy {
+            note.uid.clear();
+            note.exported_hash = None;
+        }
+        legacy[0].body = "Правка из старого vault".into();
+        let summary = store.import_obsidian_notes(&legacy).unwrap();
+        assert_eq!(summary.notes_updated, 1);
+        assert_eq!(summary.notes_added, 0);
+        let note = store.get_note(1).unwrap();
+        assert_eq!(note.body, "Правка из старого vault");
+        assert!(!note.uid.is_empty());
+
+        // Повторный импорт того же старого файла ничего не меняет и не плодит дубль.
+        let summary = store.import_obsidian_notes(&legacy).unwrap();
+        assert_eq!(summary.notes_added, 0);
+        assert_eq!(summary.notes_conflicts, 0);
+        assert_eq!(summary.notes_skipped, 1);
+        assert_eq!(store.get_note(1).unwrap().body, "Правка из старого vault");
+        assert_eq!(store.list_notes(&NoteFilter::all()).unwrap().len(), 1);
+
+        // А устаревшая копия с прежним текстом не откатывает правку.
+        let mut stale = legacy.clone();
+        stale[0].body = "Мысль".into();
+        let summary = store.import_obsidian_notes(&stale).unwrap();
+        assert_eq!(summary.notes_added, 0);
+        assert_eq!(summary.notes_conflicts, 1);
+        assert_eq!(store.get_note(1).unwrap().body, "Правка из старого vault");
+    }
+
+    #[test]
+    fn corrupted_confidence_is_error_not_fact() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_note(&NewNote::new("Нормальная"), at(25, 10))
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO notes (body, kind, created_at, updated_at, confidence, uid) \
+                 VALUES ('Битая', 'thought', ?1, ?1, 'uncertain', lower(hex(randomblob(16))))",
+                [ts(at(25, 11))],
+            )
+            .unwrap();
+        let err = store.get_note(2).unwrap_err().to_string();
+        assert!(err.contains("неизвестная уверенность"), "{err}");
+        assert!(store.list_notes(&NoteFilter::all()).is_err());
     }
 }
