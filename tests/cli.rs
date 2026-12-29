@@ -9,6 +9,18 @@ struct Ctx {
     dir: TempDir,
 }
 
+/// Команда `nit` в изолированном окружении: переменные пользователя
+/// (`NIT_DB`, `NIT_BACKUP_DIR` и редактор) не должны влиять на тесты.
+fn isolated_command() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nit"));
+    cmd.env_remove("NIT_DB")
+        .env_remove("NIT_BACKUP_DIR")
+        .env_remove("VISUAL")
+        .env_remove("EDITOR")
+        .env_remove("XDG_DATA_HOME");
+    cmd
+}
+
 impl Ctx {
     fn new() -> Self {
         Self {
@@ -21,15 +33,8 @@ impl Ctx {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nit"));
-        cmd.env_remove("NIT_DB")
-            .env_remove("NIT_BACKUP_DIR")
-            .env_remove("VISUAL")
-            .env_remove("EDITOR")
-            .env_remove("XDG_DATA_HOME")
-            .arg("--db")
-            .arg(self.db())
-            .args(args);
+        let mut cmd = isolated_command();
+        cmd.arg("--db").arg(self.db()).args(args);
         cmd
     }
 
@@ -1238,9 +1243,7 @@ fn concurrent_adds_do_not_lose_notes() {
     for round in 0..rounds {
         let mut children = Vec::with_capacity(workers);
         for j in 0..workers {
-            let child = Command::new(env!("CARGO_BIN_EXE_nit"))
-                .env_remove("NIT_DB")
-                .env_remove("XDG_DATA_HOME")
+            let child = isolated_command()
                 .arg("--db")
                 .arg(&db)
                 .args(["add", &format!("параллельная заметка {round}-{j}")])
@@ -1300,9 +1303,7 @@ fn backup_is_created_on_add_and_readable_as_database() {
     assert_eq!(name.len(), "nit-2026-12-27.db".len(), "{name}");
 
     // Снимок — полноценная база со свежей заметкой.
-    let listed = Command::new(env!("CARGO_BIN_EXE_nit"))
-        .env_remove("NIT_DB")
-        .env_remove("NIT_BACKUP_DIR")
+    let listed = isolated_command()
         .arg("--db")
         .arg(snapshot)
         .args(["list", "--limit", "0"])
@@ -1329,9 +1330,7 @@ fn backup_is_created_on_add_and_readable_as_database() {
     );
     assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 1);
 
-    let listed = Command::new(env!("CARGO_BIN_EXE_nit"))
-        .env_remove("NIT_DB")
-        .env_remove("NIT_BACKUP_DIR")
+    let listed = isolated_command()
         .arg("--db")
         .arg(snapshot)
         .args(["list", "--limit", "0"])
@@ -1473,9 +1472,8 @@ fn broken_pipe_does_not_panic() {
 fn database_is_created_at_given_path_and_env_var_works() {
     let ctx = Ctx::new();
     let db = ctx.dir.path().join("nested").join("dir").join("app.db");
-    let out = Command::new(env!("CARGO_BIN_EXE_nit"))
+    let out = isolated_command()
         .env("NIT_DB", &db)
-        .env_remove("XDG_DATA_HOME")
         .args(["add", "Через NIT_DB"])
         .output()
         .unwrap();
@@ -1485,7 +1483,7 @@ fn database_is_created_at_given_path_and_env_var_works() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(db.is_file(), "база должна быть создана по NIT_DB");
-    let list = Command::new(env!("CARGO_BIN_EXE_nit"))
+    let list = isolated_command()
         .env("NIT_DB", &db)
         .args(["list"])
         .output()
@@ -1588,9 +1586,7 @@ fn delete_preserves_incoming_links_and_creates_safety_snapshot() {
 
     // В страховочном снимке удалённая заметка ещё есть, в дневном — уже нет.
     let run_on = |db: &Path, args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_nit"))
-            .env_remove("NIT_DB")
-            .env_remove("NIT_BACKUP_DIR")
+        isolated_command()
             .arg("--db")
             .arg(db)
             .args(args)
@@ -1688,9 +1684,7 @@ fn json_restore_replaces_db_and_keeps_safety_snapshot() {
         .iter()
         .find(|name| name.starts_with("nit-") && name.contains('T') && name.ends_with(".db"))
         .unwrap();
-    let safety_list = Command::new(env!("CARGO_BIN_EXE_nit"))
-        .env_remove("NIT_DB")
-        .env_remove("NIT_BACKUP_DIR")
+    let safety_list = isolated_command()
         .arg("--db")
         .arg(backup_dir.join(safety))
         .args(["list", "--limit", "0"])
