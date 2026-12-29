@@ -694,11 +694,21 @@ fn cmd_edit(store: &mut Store, id: i64) -> Result<()> {
             println!("Пустой текст — изменение отменено.");
             Ok(())
         }
-        EditOutcome::Changed(text) => {
-            let updated = store.update_body(id, &text, Utc::now())?;
-            println!("✓ Заметка #{} обновлена.", updated.id);
-            Ok(())
-        }
+        EditOutcome::Changed(text) => match store.update_body(id, &text, Utc::now()) {
+            Ok(updated) => {
+                println!("✓ Заметка #{} обновлена.", updated.id);
+                Ok(())
+            }
+            Err(err) => match editor::preserve_draft(&text) {
+                Ok(path) => Err(NitError::Other(format!(
+                    "не удалось сохранить заметку #{id}: {err}; набранный текст сохранён в {}",
+                    path.display()
+                ))),
+                Err(draft_err) => Err(NitError::Other(format!(
+                    "не удалось сохранить заметку #{id}: {err}; черновик тоже не сохранился: {draft_err}"
+                ))),
+            },
+        },
     }
 }
 
@@ -1142,6 +1152,16 @@ fn cmd_export(store: &Store, args: ExportArgs) -> Result<()> {
             );
             println!("  файлов: {}", summary.files);
             println!("  карта:  {}", out.join(&summary.canvas).display());
+            if !summary.conflicts.is_empty() {
+                println!(
+                    "⚠ Не перезаписано файлов с неимпортированными правками: {}",
+                    summary.conflicts.len()
+                );
+                for file in &summary.conflicts {
+                    println!("  {file}");
+                }
+                println!("  Сначала выполните: nit import {}", out.display());
+            }
         }
     }
     Ok(())

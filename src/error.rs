@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use thiserror::Error;
 
 /// Ошибки «Нити».
@@ -36,6 +37,9 @@ pub enum NitError {
 
     #[error("редактор завершился с ошибкой (код {0})")]
     EditorFailed(i32),
+
+    #[error("редактор завершился с ошибкой (код {0}); набранный текст сохранён в {1}")]
+    EditorFailedWithDraft(i32, PathBuf),
 
     #[error("ошибка базы данных: {0}")]
     Db(#[from] rusqlite::Error),

@@ -54,7 +54,17 @@ fn edit_note_external(terminal: &mut DefaultTerminal, app: &mut App, id: i64) {
                 app.reload_notes();
                 app.status = Some(format!("✓ Заметка #{id} обновлена."));
             }
-            Err(err) => app.status = Some(format!("Ошибка: {err}")),
+            Err(err) => {
+                app.status = Some(match editor::preserve_draft(&text) {
+                    Ok(path) => format!(
+                        "Ошибка сохранения: {err}; текст сохранён в {}",
+                        path.display()
+                    ),
+                    Err(draft_err) => {
+                        format!("Ошибка сохранения: {err}; черновик не сохранился: {draft_err}")
+                    }
+                });
+            }
         },
         Ok(EditOutcome::Unchanged) => app.status = Some("Без изменений.".into()),
         Ok(EditOutcome::Empty) => app.status = Some("Пустой текст — изменение отменено.".into()),

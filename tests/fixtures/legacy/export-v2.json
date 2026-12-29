@@ -1,0 +1,55 @@
+{
+  "version": 2,
+  "exported_at": "2026-12-29T08:00:00Z",
+  "threads": [
+    {
+      "id": 1,
+      "name": "Память",
+      "summary": "Нить из JSON v2",
+      "created_at": "2026-12-24T09:00:00Z",
+      "updated_at": "2026-12-29T07:00:00Z"
+    }
+  ],
+  "notes": [
+    {
+      "id": 1,
+      "uid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "body": "Заметка v2 с uid",
+      "kind": "decision",
+      "thread_id": 1,
+      "thread": "Память",
+      "project": "Nit",
+      "tags": ["решение"],
+      "pinned": false,
+      "archived": false,
+      "created_at": "2026-12-28T10:00:00Z",
+      "updated_at": "2026-12-29T07:00:00Z",
+      "visits": 2,
+      "last_visited_at": "2026-12-29T06:00:00Z",
+      "confidence": "hypothesis",
+      "context": "разбор аудита",
+      "why": "нужна устойчивость",
+      "about": "nit"
+    }
+  ],
+  "confidence_history": [
+    {
+      "note_id": 1,
+      "old": null,
+      "new": "hypothesis",
+      "changed_at": "2026-12-28T10:00:00Z"
+    },
+    {
+      "note_id": 1,
+      "old": "hypothesis",
+      "new": "fact",
+      "changed_at": "2026-12-28T12:00:00Z"
+    },
+    {
+      "note_id": 1,
+      "old": "fact",
+      "new": "hypothesis",
+      "changed_at": "2026-12-29T07:00:00Z"
+    }
+  ]
+}

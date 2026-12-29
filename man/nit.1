@@ -1,4 +1,4 @@
-.TH NIT 1 "2026-12-28" "nit 0.21.0" "Руководство пользователя"
+.TH NIT 1 "2026-12-29" "nit 0.21.1" "Руководство пользователя"
 .SH NAME
 nit \- личная память, которая переживает сессию
 .SH SYNOPSIS
@@ -112,7 +112,9 @@ PageRank и незавершённости.
 \fBconfidence_history\fR; файлы пишутся атомарно) или Obsidian-vault (заметки с frontmatter
 \fBuid\fR/\fBsync_hash\fR, wikilinks, MOC-нити, \fBКарта.canvas\fR, \fBДашборд.md\fR,
 шаблоны и настройки Obsidian; повторный экспорт удаляет устаревшие файлы заметок с тем же
-\fBid\fR и лишний \fBthreads/без-нити.md\fR).
+\fBid\fR и лишний \fBthreads/без-нити.md\fR, но не перезаписывает и не удаляет файлы с ещё не
+импортированными правками из vault — вместо этого выводит предупреждение и подсказывает
+\fBnit import\fR).
 .TP
 .BI import " PATH"
 .br

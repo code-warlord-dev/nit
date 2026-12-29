@@ -3252,6 +3252,189 @@ mod tests {
         );
     }
 
+    const LEGACY_SCHEMA: [&str; 6] = [
+        include_str!("../tests/fixtures/legacy/v1.sql"),
+        include_str!("../tests/fixtures/legacy/v2.sql"),
+        include_str!("../tests/fixtures/legacy/v3.sql"),
+        include_str!("../tests/fixtures/legacy/v4.sql"),
+        include_str!("../tests/fixtures/legacy/v5.sql"),
+        include_str!("../tests/fixtures/legacy/v6.sql"),
+    ];
+
+    #[test]
+    fn legacy_schema_fixtures_migrate_from_every_version() {
+        for start in 1..=6i64 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("v{start}.db"));
+            let backups = dir.path().join("backups");
+            let created = ts(at(25, 10));
+            {
+                let conn = Connection::open(&path).unwrap();
+                for script in &LEGACY_SCHEMA[..start as usize] {
+                    conn.execute_batch(script).unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO threads (id, name, name_key, summary, created_at, updated_at) \
+                     VALUES (1, 'Память', 'память', 'Старая нить', ?1, ?1)",
+                    [&created],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO notes (id, thread_id, body, kind, created_at, updated_at) \
+                     VALUES (1, 1, 'Старая заметка', 'thought', ?1, ?1)",
+                    [&created],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO notes (id, thread_id, body, kind, archived, created_at, updated_at) \
+                     VALUES (2, NULL, 'Вторая со ссылкой [[#1]]', 'question', 1, ?1, ?1)",
+                    [&created],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO tags (id, name, name_key) VALUES (1, 'старое', 'старое')",
+                    [],
+                )
+                .unwrap();
+                conn.execute("INSERT INTO note_tags (note_id, tag_id) VALUES (1, 1)", [])
+                    .unwrap();
+                if start >= 2 {
+                    conn.execute(
+                        "INSERT INTO note_links (from_note_id, to_note_id) VALUES (2, 1)",
+                        [],
+                    )
+                    .unwrap();
+                }
+                if start >= 3 {
+                    conn.execute(
+                        "UPDATE notes SET confidence = 'hypothesis' WHERE id = 1",
+                        [],
+                    )
+                    .unwrap();
+                }
+                if start >= 4 {
+                    conn.execute(
+                        "UPDATE notes SET context = 'старый контекст', why = 'причина', about = 'тема' WHERE id = 1",
+                        [],
+                    )
+                    .unwrap();
+                }
+                if start >= 5 {
+                    conn.execute(
+                        "INSERT INTO confidence_history (note_id, old_confidence, new_confidence, changed_at) \
+                         VALUES (1, NULL, 'hypothesis', ?1)",
+                        [&created],
+                    )
+                    .unwrap();
+                }
+                if start >= 6 {
+                    conn.execute(
+                        "UPDATE notes SET uid = CASE id WHEN 1 THEN 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ELSE 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' END",
+                        [],
+                    )
+                    .unwrap();
+                }
+                conn.pragma_update(None, "user_version", start).unwrap();
+            }
+            let store = Store::open_with_backup(&path, Some(&backups)).unwrap();
+            let version: i64 = store
+                .conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION, "старт v{start}");
+            let n1 = store.get_note(1).unwrap();
+            assert_eq!(n1.body, "Старая заметка");
+            assert!(!n1.uid.is_empty(), "v{start}: uid должен быть заполнен");
+            assert_eq!(n1.tags, vec!["старое"]);
+            assert_eq!(
+                n1.confidence,
+                if start >= 3 {
+                    Confidence::Hypothesis
+                } else {
+                    Confidence::Fact
+                }
+            );
+            assert_eq!(
+                n1.context.as_deref(),
+                if start >= 4 {
+                    Some("старый контекст")
+                } else {
+                    None
+                }
+            );
+            let n2 = store.get_note(2).unwrap();
+            assert!(n2.archived, "v{start}: архивный флаг сохраняется");
+            assert!(!n2.uid.is_empty());
+            let outgoing = store.outgoing_links(2).unwrap();
+            assert_eq!(
+                outgoing.iter().map(|l| l.id).collect::<Vec<_>>(),
+                vec![1],
+                "v{start}: ссылка сохранена"
+            );
+            if start >= 5 {
+                assert_eq!(store.confidence_history().unwrap().len(), 1);
+            }
+            if start < SCHEMA_VERSION {
+                let snapshots: Vec<_> = std::fs::read_dir(&backups)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("db"))
+                    .collect();
+                assert_eq!(snapshots.len(), 1, "v{start}: страховочный снимок");
+                let snap = Connection::open(&snapshots[0]).unwrap();
+                let snap_version: i64 = snap
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .unwrap();
+                assert_eq!(snap_version, start);
+            } else {
+                assert!(!backups.exists(), "v{start}: миграции нет, снимок не нужен");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_json_fixtures_import_and_restore() {
+        let v1: crate::export::JsonExport =
+            serde_json::from_str(include_str!("../tests/fixtures/legacy/export-v1.json")).unwrap();
+        assert_eq!(v1.version, 1);
+        assert!(v1.confidence_history.is_empty());
+        let mut store = Store::open_in_memory().unwrap();
+        let summary = store
+            .import_export_with_history(&v1.threads, &v1.notes, &v1.confidence_history)
+            .unwrap();
+        assert_eq!(summary.notes_added, 2);
+        let n1 = store.get_note(1).unwrap();
+        assert_eq!(n1.body, "Первая заметка из JSON v1");
+        assert!(!n1.uid.is_empty());
+        assert_eq!(n1.confidence, Confidence::Fact);
+        assert_eq!(store.outgoing_links(2).unwrap()[0].id, 1);
+        assert_eq!(store.confidence_history().unwrap().len(), 2);
+
+        let v2: crate::export::JsonExport =
+            serde_json::from_str(include_str!("../tests/fixtures/legacy/export-v2.json")).unwrap();
+        assert_eq!(v2.version, 2);
+        assert_eq!(v2.confidence_history.len(), 3);
+        let mut restored = Store::open_in_memory().unwrap();
+        restored
+            .add_note(&NewNote::new("Чужая"), at(20, 10))
+            .unwrap();
+        let summary = restored
+            .restore_export(&v2.threads, &v2.notes, &v2.confidence_history)
+            .unwrap();
+        assert_eq!(summary.notes_added, 1);
+        let n = restored.get_note(1).unwrap();
+        assert_eq!(n.uid, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(n.kind, Kind::Decision);
+        assert_eq!(n.confidence, Confidence::Hypothesis);
+        assert_eq!(n.context.as_deref(), Some("разбор аудита"));
+        assert_eq!(n.why.as_deref(), Some("нужна устойчивость"));
+        assert_eq!(n.about.as_deref(), Some("nit"));
+        assert_eq!(
+            restored.confidence_history().unwrap(),
+            v2.confidence_history
+        );
+    }
+
     #[test]
     fn migrates_v1_links_from_existing_bodies() {
         let dir = tempfile::tempdir().unwrap();

@@ -64,6 +64,9 @@ pub struct ObsidianSummary {
     pub notes: usize,
     pub threads: usize,
     pub canvas: String,
+    /// Файлы заметок, которые не перезаписаны/не удалены, потому что в vault
+    /// есть ещё не импортированные правки (содержимое расходится с `sync_hash`).
+    pub conflicts: Vec<String>,
 }
 
 /// Собрать данные для JSON-бэкапа (включая архив).
@@ -255,15 +258,88 @@ fn obsidian_frontmatter_id(content: &str) -> Option<i64> {
         .find_map(|line| line.strip_prefix("id: ")?.trim().parse().ok())
 }
 
+/// Файл заметки, уже лежащий в `notes/` vault'а.
+struct ExistingObsidianNote {
+    path: std::path::PathBuf,
+    stem: String,
+    /// Содержимое файла расходится с тем, что было выгружено/лежит в базе:
+    /// значит, в vault есть непринятые правки, и такой файл трогать нельзя.
+    dirty: bool,
+}
+
+/// Просканировать существующие файлы заметок и определить, какие из них
+/// безопасно перезаписывать/удалять, а какие содержат правки из Obsidian.
+fn scan_existing_obsidian_notes(
+    notes_dir: &Path,
+    db_hashes: &HashMap<i64, String>,
+) -> Result<HashMap<i64, Vec<ExistingObsidianNote>>> {
+    let mut out: HashMap<i64, Vec<ExistingObsidianNote>> = HashMap::new();
+    for entry in fs::read_dir(notes_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(id) = obsidian_frontmatter_id(&content) else {
+            continue;
+        };
+        if id <= 0 {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(file_name)
+            .to_string();
+        let parsed = parse_obsidian_note(&content, Utc::now());
+        let dirty = match &parsed {
+            Some(note) => {
+                let vault_hash = note.content_hash();
+                let matches_db = db_hashes.get(&id).is_some_and(|hash| *hash == vault_hash);
+                match note.exported_hash.as_deref() {
+                    // Есть sync_hash: чисто, если содержимое ровно то, что
+                    // было выгружено, или если оно уже совпадает с базой
+                    // (правку из vault успели импортировать).
+                    Some(baseline) => vault_hash != baseline && !matches_db,
+                    // Старый файл без sync_hash: чисто, только если его
+                    // содержимое совпадает с текущей базой.
+                    None => !matches_db,
+                }
+            }
+            // Не смогли разобрать frontmatter — консервативно считаем
+            // файл изменённым вручную и не трогаем.
+            None => true,
+        };
+        out.entry(id)
+            .or_default()
+            .push(ExistingObsidianNote { path, stem, dirty });
+    }
+    for files in out.values_mut() {
+        files.sort_by(|a, b| a.stem.cmp(&b.stem));
+    }
+    Ok(out)
+}
+
 /// Удаляет устаревшие файлы заметок с тем же `id` (например, после смены текста/slug).
+/// Файлы с неимпортированными правками (`protected`) не трогает.
 fn remove_stale_obsidian_note_files(
     notes_dir: &Path,
     current: &HashMap<i64, String>,
+    protected: &HashSet<std::path::PathBuf>,
 ) -> Result<()> {
     for entry in fs::read_dir(notes_dir)? {
         let entry = entry?;
         let path = entry.path();
         if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        if protected.contains(&path) {
             continue;
         }
         let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -405,6 +481,47 @@ pub fn export_obsidian(
     for note in &notes {
         note_names.insert(note.id, note_file_stem(note));
     }
+
+    // Защита неимпортированных правок vault: перед перезаписью проверяем,
+    // совпадает ли содержимое файла с его sync_hash (или, для старых файлов
+    // без sync_hash, с текущей базой). Если файл меняли в Obsidian и ещё не
+    // импортировали, оставляем его как есть и сообщаем о конфликте.
+    let db_hashes: HashMap<i64, String> = notes
+        .iter()
+        .map(|note| (note.id, note.content_hash()))
+        .collect();
+    let existing = scan_existing_obsidian_notes(&notes_dir, &db_hashes)?;
+    let mut conflicts: Vec<String> = Vec::new();
+    let mut protected: HashSet<std::path::PathBuf> = HashSet::new();
+
+    for (id, files) in &existing {
+        if !db_hashes.contains_key(id) {
+            // Заметки в базе уже нет: удалять можно только чистые
+            // сгенерированные файлы; всё, что меняли в vault, сохраняем.
+            for file in files {
+                if file.dirty {
+                    protected.insert(file.path.clone());
+                    conflicts.push(format!("notes/{}.md", file.stem));
+                }
+            }
+        }
+    }
+    for note in &notes {
+        let desired = note_names[&note.id].clone();
+        if let Some(files) = existing.get(&note.id)
+            && let Some(dirty_file) = files.iter().find(|file| file.dirty)
+        {
+            for file in files {
+                protected.insert(file.path.clone());
+            }
+            let chosen = files
+                .iter()
+                .find(|file| file.stem == desired)
+                .unwrap_or(dirty_file);
+            note_names.insert(note.id, chosen.stem.clone());
+            conflicts.push(format!("notes/{}.md", chosen.stem));
+        }
+    }
     let mut thread_names: HashMap<i64, String> = HashMap::new();
     for summary in &thread_summaries {
         let stem = format!("{:04}-{}", summary.thread.id, slugify(&summary.thread.name));
@@ -416,6 +533,13 @@ pub fn export_obsidian(
     // Файлы заметок.
     for note in &notes {
         let stem = &note_names[&note.id];
+        // Файл с правками из vault не перезаписываем (см. проверку выше).
+        if existing
+            .get(&note.id)
+            .is_some_and(|files| files.iter().any(|file| file.dirty))
+        {
+            continue;
+        }
         let mut md = String::new();
         md.push_str("---\n");
         md.push_str(&format!("id: {}\n", note.id));
@@ -509,7 +633,7 @@ pub fn export_obsidian(
         md.push('\n');
         write_file_atomic(&notes_dir.join(format!("{stem}.md")), md.as_bytes())?;
     }
-    remove_stale_obsidian_note_files(&notes_dir, &note_names)?;
+    remove_stale_obsidian_note_files(&notes_dir, &note_names, &protected)?;
 
     // MOC-файлы нитей.
     let mut moc_bodies: HashMap<Option<i64>, String> = HashMap::new();
@@ -798,11 +922,14 @@ pub fn export_obsidian(
     write_file_atomic(&dashboard_path, dashboard.as_bytes())?;
 
     let files = notes.len() + thread_summaries.len() + usize::from(has_inbox) + 3;
+    conflicts.sort();
+    conflicts.dedup();
     Ok(ObsidianSummary {
         files,
         notes: notes.len(),
         threads: thread_summaries.len(),
         canvas: canvas_name.to_string(),
+        conflicts,
     })
 }
 
@@ -1921,6 +2048,148 @@ mod tests {
         assert_eq!(unquote_yaml("\"\\\\n\""), "\\n");
         assert_eq!(unquote_yaml("\"a\\nb\""), "a\nb");
         assert_eq!(unquote_yaml("\"\\\"q\\\"\""), "\"q\"");
+    }
+
+    fn note_files(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut paths: Vec<_> = fs::read_dir(dir.join("notes"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn obsidian_export_keeps_unimported_vault_edits() {
+        let mut store = Store::open_in_memory().unwrap();
+        let note = store
+            .add_note(&NewNote::new("Исходная мысль"), at(25, 10))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("vault");
+        let first = export_obsidian(&store, &out, at(27, 15)).unwrap();
+        assert!(first.conflicts.is_empty(), "{:?}", first.conflicts);
+        let path = note_files(&out).into_iter().next().unwrap();
+        let original = fs::read_to_string(&path).unwrap();
+        // Правим текст прямо в vault, не импортируя.
+        fs::write(
+            &path,
+            original.replace("Исходная мысль", "Правка в Obsidian"),
+        )
+        .unwrap();
+
+        // Повторный экспорт не затирает правку и сообщает о конфликте.
+        let second = export_obsidian(&store, &out, at(27, 16)).unwrap();
+        assert_eq!(second.conflicts.len(), 1, "{:?}", second.conflicts);
+        let kept = fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("Правка в Obsidian"), "{kept}");
+        assert_eq!(store.get_note(note.id).unwrap().body, "Исходная мысль");
+
+        // После импорта правки файл уже совпадает с базой — экспорт снова
+        // обновляет его (в частности sync_hash) без конфликта.
+        let parsed = parse_obsidian_vault(&out, at(27, 17)).unwrap();
+        let summary = store.import_obsidian_notes(&parsed).unwrap();
+        assert_eq!(summary.notes_updated, 1);
+        assert_eq!(store.get_note(note.id).unwrap().body, "Правка в Obsidian");
+        let third = export_obsidian(&store, &out, at(27, 18)).unwrap();
+        assert!(third.conflicts.is_empty(), "{:?}", third.conflicts);
+        let new_files = note_files(&out);
+        assert_eq!(new_files.len(), 1);
+        assert!(
+            new_files[0].ends_with("0001-правка-в-obsidian.md"),
+            "{new_files:?}"
+        );
+        assert!(!path.exists(), "старый чистый файл должен быть удалён");
+        let updated = fs::read_to_string(&new_files[0]).unwrap();
+        assert!(updated.contains("Правка в Obsidian"), "{updated}");
+        let current_hash = store.get_note(note.id).unwrap().content_hash();
+        assert!(updated.contains(&current_hash), "{updated}");
+    }
+
+    #[test]
+    fn obsidian_reexport_protects_dirty_stale_and_deleted_files() {
+        let mut store = Store::open_in_memory().unwrap();
+        let n1 = store
+            .add_note(&NewNote::new("Первая мысль"), at(25, 10))
+            .unwrap();
+        let n2 = store
+            .add_note(&NewNote::new("Вторая мысль"), at(25, 11))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("vault");
+        export_obsidian(&store, &out, at(27, 15)).unwrap();
+        let files = note_files(&out);
+        assert_eq!(files.len(), 2);
+        let first_path = files
+            .iter()
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("0001-")
+            })
+            .unwrap()
+            .clone();
+        let second_path = files
+            .iter()
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("0002-")
+            })
+            .unwrap()
+            .clone();
+        // Обе заметки правим в vault.
+        for path in [&first_path, &second_path] {
+            let text = fs::read_to_string(path).unwrap();
+            fs::write(path, format!("{text}\nДописано в vault.\n")).unwrap();
+        }
+        // Заметку #1 меняем и в базе (расходящийся заголовок → новый slug),
+        // заметку #2 удаляем из базы.
+        store
+            .update_body(n1.id, "Новый заголовок", at(27, 16))
+            .unwrap();
+        store.delete_note(n2.id).unwrap();
+
+        let summary = export_obsidian(&store, &out, at(27, 17)).unwrap();
+        assert_eq!(summary.conflicts.len(), 2, "{:?}", summary.conflicts);
+        // Грязный старый файл #1 сохранён с правкой, новый файл не создан.
+        assert!(first_path.exists());
+        let kept1 = fs::read_to_string(&first_path).unwrap();
+        assert!(kept1.contains("Дописано в vault."), "{kept1}");
+        assert!(
+            !out.join("notes/0001-новый-заголовок.md").exists(),
+            "не должны создавать второй файл для заметки с грязным vault-файлом"
+        );
+        // Грязный файл удалённой заметки #2 тоже сохранён.
+        assert!(second_path.exists());
+        let kept2 = fs::read_to_string(&second_path).unwrap();
+        assert!(kept2.contains("Дописано в vault."), "{kept2}");
+        // MOC ссылается на сохранённый старый файл.
+        let moc = fs::read_to_string(out.join("threads/без-нити.md")).unwrap();
+        assert!(moc.contains("0001-первая-мысль"), "{moc}");
+        assert!(!moc.contains("0002-"), "{moc}");
+
+        // Чистый (не изменённый в vault) файл удалённой заметки удаляется.
+        let dir2 = tempfile::tempdir().unwrap();
+        let out2 = dir2.path().join("vault");
+        let n3 = store
+            .add_note(&NewNote::new("Третья мысль"), at(25, 12))
+            .unwrap();
+        export_obsidian(&store, &out2, at(27, 18)).unwrap();
+        store.delete_note(n3.id).unwrap();
+        let summary = export_obsidian(&store, &out2, at(27, 19)).unwrap();
+        assert!(summary.conflicts.is_empty(), "{:?}", summary.conflicts);
+        assert!(
+            !note_files(&out2).iter().any(|p| p
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("0003-")),
+            "чистый файл удалённой заметки #3 должен быть удалён"
+        );
     }
 
     #[test]

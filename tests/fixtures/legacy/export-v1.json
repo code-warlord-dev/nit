@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "exported_at": "2026-12-25T12:00:00Z",
+  "threads": [
+    {
+      "id": 1,
+      "name": "Память",
+      "summary": "Старая нить из JSON v1",
+      "created_at": "2026-12-24T09:00:00Z",
+      "updated_at": "2026-12-25T10:00:00Z"
+    }
+  ],
+  "notes": [
+    {
+      "id": 1,
+      "body": "Первая заметка из JSON v1",
+      "kind": "thought",
+      "thread_id": 1,
+      "thread": "Память",
+      "project": "Nit",
+      "tags": ["память"],
+      "pinned": false,
+      "archived": false,
+      "created_at": "2026-12-25T10:00:00Z",
+      "updated_at": "2026-12-25T10:05:00Z",
+      "visits": 1,
+      "last_visited_at": "2026-12-25T11:00:00Z"
+    },
+    {
+      "id": 2,
+      "body": "Вторая со ссылкой [[#1]]",
+      "kind": "question",
+      "thread_id": 1,
+      "thread": "Память",
+      "project": null,
+      "tags": [],
+      "pinned": true,
+      "archived": false,
+      "created_at": "2026-12-25T10:10:00Z",
+      "updated_at": "2026-12-25T10:10:00Z",
+      "visits": 0,
+      "last_visited_at": null
+    }
+  ]
+}

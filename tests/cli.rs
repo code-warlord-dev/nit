@@ -1772,6 +1772,65 @@ fn import_v1_json_generates_uids_and_confidence_history() {
 }
 
 #[test]
+fn obsidian_export_warns_and_keeps_unimported_vault_edits() {
+    let ctx = Ctx::new();
+    ctx.ok(&["add", "Исходная мысль", "--thread", "Память"]);
+    let vault = ctx.dir.path().join("vault");
+    let out = ctx.ok(&[
+        "export",
+        "--format",
+        "obsidian",
+        "--out",
+        vault.to_str().unwrap(),
+    ]);
+    assert!(!out.contains("Не перезаписано"), "{out}");
+    let note_path = std::fs::read_dir(vault.join("notes"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .next()
+        .unwrap();
+    let text = std::fs::read_to_string(&note_path).unwrap();
+    std::fs::write(&note_path, text.replace("Исходная мысль", "Правка в vault")).unwrap();
+
+    let out = ctx.ok(&[
+        "export",
+        "--format",
+        "obsidian",
+        "--out",
+        vault.to_str().unwrap(),
+    ]);
+    assert!(out.contains("Не перезаписано файлов"), "{out}");
+    assert!(out.contains("nit import"), "{out}");
+    let kept = std::fs::read_to_string(&note_path).unwrap();
+    assert!(kept.contains("Правка в vault"), "{kept}");
+    assert!(ctx.ok(&["show", "1"]).contains("Исходная мысль"));
+
+    // После импорта правки экспорт снова проходит без конфликтов.
+    ctx.ok(&["import", vault.to_str().unwrap()]);
+    let out = ctx.ok(&[
+        "export",
+        "--format",
+        "obsidian",
+        "--out",
+        vault.to_str().unwrap(),
+    ]);
+    assert!(!out.contains("Не перезаписано"), "{out}");
+    let exported = std::fs::read_to_string(
+        vault.join("notes").join(
+            std::fs::read_dir(vault.join("notes"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name())
+                .find(|n| n.to_string_lossy().starts_with("0001-"))
+                .unwrap(),
+        ),
+    )
+    .unwrap();
+    assert!(exported.contains("Правка в vault"), "{exported}");
+}
+
+#[test]
 fn obsidian_import_reports_conflicts_and_keeps_db_version() {
     let ctx = Ctx::new();
     ctx.ok(&["add", "Исходная мысль", "--thread", "Память"]);

@@ -190,6 +190,36 @@ fn collect_evidence(notes: &[Note], edges: &[(i64, i64)]) -> Evidence {
     stats
 }
 
+/// Единый расчёт достоверности и зрелости заметки.
+///
+/// `reliability` — композитная оценка уверенности: априорная уверенность заметки
+/// плюс входящие доказательства (`support − contradict`), исходящие ссылки и
+/// визиты. Это не вероятность истинности и не независимая проверка.
+/// `maturity` — только для решений: уверенность, доказательства, визиты и возраст.
+/// Формулы намеренно сохранены как в 0.11–0.21 (значения попадают в Obsidian
+/// frontmatter и Dataview); пересмотр semantics — в этапе Decision History.
+fn note_scores(note: &Note, evidence: &Evidence, now: DateTime<Utc>) -> (f64, Option<f64>) {
+    let net = evidence.net(note.id);
+    let outgoing = evidence.outgoing(note.id);
+    let visits = note.visits.max(0) as f64;
+    let base = confidence_prior(note.confidence);
+    let reliability = 1.0 - (1.0 - base) * (-(0.6 * net + 0.2 * outgoing + 0.1 * visits)).exp();
+    let maturity = if note.kind == Kind::Decision {
+        let age_days = (now - note.created_at).num_days().max(0) as f64;
+        let age_factor = 1.0 - (-age_days / 14.0).exp();
+        Some(
+            (0.45 * confidence_weight(note.confidence)
+                + 0.30 * (1.0 - (-net / 2.0).exp())
+                + 0.15 * (visits / 5.0).min(1.0)
+                + 0.10 * age_factor)
+                .clamp(0.0, 1.0),
+        )
+    } else {
+        None
+    };
+    (reliability.clamp(0.0, 1.0), maturity)
+}
+
 /// Посчитать инсайты по активным заметкам.
 pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insights> {
     let all_notes = store.list_notes(&NoteFilter {
@@ -228,27 +258,11 @@ pub fn compute(store: &Store, now: DateTime<Utc>, limit: usize) -> Result<Insigh
     let scored: Vec<ScoredNote> = notes
         .iter()
         .map(|note| {
-            let net = evidence.net(note.id);
-            let outgoing = evidence.outgoing(note.id);
-            let visits = note.visits.max(0) as f64;
-            let base = confidence_prior(note.confidence);
-            let reliability =
-                1.0 - (1.0 - base) * (-(0.6 * net + 0.2 * outgoing + 0.1 * visits)).exp();
-            let maturity = if note.kind == Kind::Decision {
-                let age_days = (now - note.created_at).num_days().max(0) as f64;
-                let age_factor = 1.0 - (-age_days / 14.0).exp();
-                let maturity = 0.45 * confidence_weight(note.confidence)
-                    + 0.30 * (1.0 - (-net / 2.0).exp())
-                    + 0.15 * (visits / 5.0).min(1.0)
-                    + 0.10 * age_factor;
-                Some(maturity.clamp(0.0, 1.0))
-            } else {
-                None
-            };
+            let (reliability, maturity) = note_scores(note, &evidence, now);
             ScoredNote {
                 note: note.clone(),
-                reliability: reliability.clamp(0.0, 1.0),
-                evidence: net,
+                reliability,
+                evidence: evidence.net(note.id),
                 support: evidence.support(note.id),
                 contradict: evidence.contradict(note.id),
                 maturity,
@@ -366,29 +380,11 @@ pub fn scores(store: &Store, now: DateTime<Utc>) -> Result<HashMap<i64, NoteScor
     for note in &notes {
         let support = evidence_stats.support(note.id);
         let contradict = evidence_stats.contradict(note.id);
-        let evidence = support - contradict;
-        let outgoing = evidence_stats.outgoing(note.id);
-        let visits = note.visits.max(0) as f64;
-        let base = confidence_prior(note.confidence);
-        let reliability =
-            1.0 - (1.0 - base) * (-(0.6 * evidence + 0.2 * outgoing + 0.1 * visits)).exp();
-        let maturity = if note.kind == Kind::Decision {
-            let age_days = (now - note.created_at).num_days().max(0) as f64;
-            let age_factor = 1.0 - (-age_days / 14.0).exp();
-            Some(
-                (0.45 * confidence_weight(note.confidence)
-                    + 0.30 * (1.0 - (-evidence / 2.0).exp())
-                    + 0.15 * (visits / 5.0).min(1.0)
-                    + 0.10 * age_factor)
-                    .clamp(0.0, 1.0),
-            )
-        } else {
-            None
-        };
+        let (reliability, maturity) = note_scores(note, &evidence_stats, now);
         out.insert(
             note.id,
             NoteScores {
-                reliability: reliability.clamp(0.0, 1.0),
+                reliability,
                 support,
                 contradict,
                 maturity,
